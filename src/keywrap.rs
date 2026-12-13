@@ -46,6 +46,7 @@ pub(crate) fn unwrap_rc4<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hex::FromHex;
 
     #[test]
     fn cipher_states_are_wiped_on_drop() {
@@ -57,7 +58,7 @@ mod tests {
     // RFC 3394 section 4.1.
     #[test]
     fn test_128_data_128_kek() {
-        let kek = core::array::from_fn(|i| i as u8);
+        let kek = <[u8; 16]>::from_hex("000102030405060708090A0B0C0D0E0F").unwrap();
         let mut wrapped = hex::decode("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5").unwrap();
         let mut out = [0xff; 32];
         assert_eq!(
@@ -84,8 +85,8 @@ mod tests {
     // RFC 6229, 256-bit key 1, offset 0x100.
     #[test]
     fn test_iv_kek_concatenation_and_skip() {
-        let iv = core::array::from_fn(|i| i as u8 + 1);
-        let kek = core::array::from_fn(|i| i as u8 + 17);
+        let iv = <[u8; 16]>::from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let kek = <[u8; 16]>::from_hex("1112131415161718191a1b1c1d1e1f20").unwrap();
         let mut out = [0xff; 32];
         let data = unwrap_rc4(&kek, &iv, &[0; 16], &mut out).unwrap();
         assert_eq!(hex::encode(data), "02e1e7056b0f623900496422943e97b6");

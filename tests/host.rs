@@ -4,10 +4,15 @@
 
 // Black-box driver for the production supplicant. Inputs are synthetic.
 use hmac::{Hmac, KeyInit, Mac};
-use wpa_core::*;
+use wpa_core::{
+    AUTH_TIMEOUT_MS, Action, ActionId, Association, AssociationId, CONFIRM_TIMEOUT_MS, Cipher,
+    ConfigError, Disposition, EntropyError, Error, Failure, GTK_HISTORY_CAPACITY, KeyType,
+    MAX_EAPOL_LEN, MIC_HOLD_MS, MichaelMicFailureOutcome, Mode, NonceSource, Pmk, RETRY_MS,
+    RX_CAPACITY, Status, Submission, Supplicant,
+};
 
 mod common;
-use common::*;
+use common::{AP, CCMP, MODES, STA, fixture, prefix, raw_pmk, roam_ap, vector};
 
 fn config(mode: Mode) -> Association {
     Association::new(mode, STA, AP, raw_pmk(), &fixture(mode, "ie"), None).unwrap()
@@ -182,6 +187,27 @@ fn resign(mode: Mode, bytes: &mut [u8], replay: u64) {
         }
     };
     bytes[81..97].copy_from_slice(&mic);
+}
+
+#[test]
+fn recovery_preserves_the_typed_failure() {
+    use core::error::Error as _;
+
+    fn check_error<E: core::error::Error + Send + Sync + 'static>() {}
+    check_error::<ConfigError>();
+    check_error::<EntropyError>();
+    check_error::<Failure>();
+    check_error::<Error>();
+
+    let mut d = Driver::new(CCMP);
+    let error = d.core.tick(AUTH_TIMEOUT_MS).unwrap_err();
+    let cause = error.source().unwrap();
+    assert_eq!(
+        cause.downcast_ref::<Failure>(),
+        Some(&Failure::AuthenticationTimeout)
+    );
+    assert!(cause.source().is_none());
+    assert!(d.core.cancel(d.id).unwrap_err().source().is_none());
 }
 
 #[test]

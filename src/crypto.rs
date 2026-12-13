@@ -22,15 +22,12 @@ pub(crate) struct Ssid {
 
 impl Ssid {
     fn new(ssid: &[u8]) -> Result<Self, ConfigError> {
-        if !(1..=32).contains(&ssid.len()) {
+        let Ok(len @ 1..=32) = u8::try_from(ssid.len()) else {
             return Err(ConfigError::InvalidSsid);
-        }
+        };
         let mut bytes = Zeroizing::new([0; 32]);
         bytes[..ssid.len()].copy_from_slice(ssid);
-        Ok(Self {
-            bytes,
-            len: ssid.len() as u8,
-        })
+        Ok(Self { bytes, len })
     }
 }
 
@@ -48,6 +45,7 @@ pub struct Pmk {
 impl Pmk {
     /// Import a raw PSK. Use [`Self::for_ssid`] to bind it to a network before
     /// starting a connection that should support roaming.
+    #[must_use]
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key: Zeroizing::new(key),
@@ -59,7 +57,11 @@ impl Pmk {
     ///
     /// A derived or previously bound key requires an exact SSID match. An
     /// unbound raw key takes its SSID from the caller. The original is unchanged.
-    /// An invalid length or a different SSID returns [`ConfigError::InvalidSsid`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidSsid`] for a different SSID or a length
+    /// outside 1–32 bytes.
     pub fn for_ssid(&self, ssid: &[u8]) -> Result<Self, ConfigError> {
         let ssid = Ssid::new(ssid)?;
         if self.ssid.as_ref().is_some_and(|bound| bound != &ssid) {
@@ -84,6 +86,11 @@ impl Pmk {
     }
 
     /// Derive a WPA PSK from 8–63 printable ASCII bytes and a binary SSID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidPassphrase`] for any other passphrase or
+    /// [`ConfigError::InvalidSsid`] for an SSID outside 1–32 bytes.
     pub fn derive(passphrase: &[u8], ssid: &[u8]) -> Result<Self, ConfigError> {
         let mut pmk = Self::for_derivation(passphrase, ssid)?;
         pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, ssid, PBKDF2_ROUNDS, &mut pmk.key[..]);
@@ -92,6 +99,11 @@ impl Pmk {
 
     /// As [`Self::derive`], polling a deadline or cancellation predicate every
     /// 64 rounds. Returning false discards the partially derived key.
+    ///
+    /// # Errors
+    ///
+    /// Validates inputs as in [`Self::derive`] before the first poll. Returns
+    /// [`ConfigError::Cancelled`] if `keep_going` returns false.
     pub fn derive_while(
         passphrase: &[u8],
         ssid: &[u8],
@@ -101,9 +113,10 @@ impl Pmk {
 
         // RustCrypto's one-shot PBKDF2 has no cancellation hook. Schedule
         // its HMAC rounds here only when the caller needs bounded polling.
-        let prf = HmacSha1::new_from_slice(passphrase).expect("HMAC accepts any key length");
+        let prf =
+            HmacSha1::new_from_slice(passphrase).map_err(|_| ConfigError::InvalidPassphrase)?;
         let mut u = Zeroizing::new([0u8; 20]);
-        for (i, block) in pmk.key.chunks_mut(20).enumerate() {
+        for (index, block) in (1u32..).zip(pmk.key.chunks_mut(20)) {
             for round in 0..PBKDF2_ROUNDS {
                 if round % 64 == 0 && !keep_going() {
                     return Err(ConfigError::Cancelled);
@@ -111,7 +124,7 @@ impl Pmk {
                 let mut hmac = prf.clone();
                 if round == 0 {
                     hmac.update(ssid);
-                    hmac.update(&((i + 1) as u32).to_be_bytes());
+                    hmac.update(&index.to_be_bytes());
                 } else {
                     hmac.update(&u[..]);
                 }
@@ -129,12 +142,12 @@ impl Pmk {
 
 // IEEE 802.11-2016 12.7.1.2. The counter starts at zero, unlike PBKDF2.
 fn prf(k: &[u8], a: &str, b: &[u8], result: &mut [u8]) {
-    for (i, chunk) in result.chunks_mut(20).enumerate() {
+    for (i, chunk) in (0u8..).zip(result.chunks_mut(20)) {
         let mut hmac = HmacSha1::new_from_slice(k).expect("HMAC accepts any key length");
         hmac.update(a.as_bytes());
         hmac.update(&[0u8]);
         hmac.update(b);
-        hmac.update(&[i as u8]);
+        hmac.update(&[i]);
         let mut digest = hmac.finalize().into_bytes();
         chunk.copy_from_slice(&digest[..chunk.len()]);
         digest.as_mut_slice().zeroize();
@@ -174,9 +187,11 @@ impl Ptk {
     fn kck(&self) -> &[u8] {
         &self.bytes[..16]
     }
+
     pub fn kek(&self) -> &[u8; 16] {
-        self.bytes[16..32].try_into().unwrap()
+        self.bytes[16..32].try_into().expect("the KEK is 16 bytes")
     }
+
     pub fn tk(&self) -> &[u8] {
         &self.bytes[32..32 + self.cipher.key_len()]
     }
@@ -188,14 +203,18 @@ impl Ptk {
     pub fn mic(&self, parts: &[&[u8]]) -> [u8; 16] {
         match self.cipher {
             Cipher::Ccmp128 => {
-                let mut mac = HmacSha1::new_from_slice(self.kck()).unwrap();
+                let mut mac =
+                    HmacSha1::new_from_slice(self.kck()).expect("HMAC accepts a 16-byte KCK");
                 for part in parts {
                     mac.update(part);
                 }
-                mac.finalize().into_bytes()[..16].try_into().unwrap()
+                let mut mic = [0; 16];
+                mic.copy_from_slice(&mac.finalize().into_bytes()[..16]);
+                mic
             }
             Cipher::Tkip => {
-                let mut mac = Hmac::<md5::Md5>::new_from_slice(self.kck()).unwrap();
+                let mut mac = Hmac::<md5::Md5>::new_from_slice(self.kck())
+                    .expect("HMAC accepts a 16-byte KCK");
                 for part in parts {
                     mac.update(part);
                 }
@@ -293,7 +312,7 @@ mod tests {
                 Err(ConfigError::InvalidPassphrase)
             ));
         }
-        for ssid in [&[][..], &[0; 33]] {
+        for ssid in [&[][..], &[0; 33], &[0; 257]] {
             assert!(matches!(
                 Pmk::derive(b"password", ssid),
                 Err(ConfigError::InvalidSsid)

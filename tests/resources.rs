@@ -1,10 +1,13 @@
 // Host-only instrumentation. Independent of the production allocator.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use wpa_core::*;
+use wpa_core::{
+    Association, Disposition, EntropyError, Error, MAX_EAPOL_LEN, Mode, Pmk, RX_CAPACITY, Status,
+    Submission, Supplicant,
+};
 
 mod common;
-use common::*;
+use common::{AP, MODES, STA, fixture, raw_pmk, roam_ap, vector};
 
 #[derive(Clone, Copy, Default)]
 struct Counts {
@@ -110,7 +113,7 @@ fn measure_session(mode: Mode) {
     let rekey = fixture(mode, "rekey");
     let bssid = roam_ap();
     let target_ie = fixture(mode, "roam_ie");
-    let target_xe = matches!(mode, Mode::Wpa2(_)).then(|| vector("roam_rsnxe"));
+    let target_rsnxe = matches!(mode, Mode::Wpa2(_)).then(|| vector("roam_rsnxe"));
     let target_m1 = fixture(mode, "roam_m1");
     let target_m3 = fixture(mode, "roam_m3");
     let target_group = initial_group.as_ref().map(|_| fixture(mode, "roam_group"));
@@ -142,7 +145,7 @@ fn measure_session(mode: Mode) {
     assert_eq!(actions, if initial_group.is_some() { 7 } else { 6 });
 
     let target =
-        Association::new(mode, STA, bssid, key(), &target_ie, target_xe.as_deref()).unwrap();
+        Association::new(mode, STA, bssid, key(), &target_ie, target_rsnxe.as_deref()).unwrap();
     let next = core.begin_roam(id, target, 2).unwrap();
     assert_eq!(core.receive(next, &target_m1, 2), Ok(Disposition::Queued));
     assert_eq!(core.receive(next, &target_m3, 2), Ok(Disposition::Queued));

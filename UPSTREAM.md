@@ -24,9 +24,10 @@ with its original scope. All donor paths below are relative to
 | `src/rsna.rs`, `src/handshake.rs`, `tests/cases/roaming.rs` | `sme/src/client/{protection,rsn,state/mod}.rs` | The caller selects the AP. The core checks negotiated protection, scopes events to the new BSSID and defers early EAPOL until reassociation succeeds. |
 | `tests/host.rs`, `tests/cases/` | Test cases in the above four-way and RSNA modules | Adapted replay, nonce, IV, retry, confirmation and duplicate-installation cases using the public API. The driver and failure-injection harnesses are local. |
 
-The core uses the crates.io releases of RustCrypto and `zeroize`. Default
-features are disabled on each direct runtime dependency. The AES, RC4,
-HMAC and hash implementations enable zeroization. RC4 uses data-dependent
+The core uses RustCrypto and `zeroize` from crates.io. Like f33's `wlan-rsn`
+and `wlan-eapol`, it derives errors with `thiserror`. Default features are
+disabled on each direct runtime dependency. The AES, RC4, HMAC and hash
+implementations enable zeroization. RC4 uses data-dependent
 table accesses and is restricted to legacy descriptor version 1.
 
 `Pmk::derive` uses `pbkdf2::pbkdf2_hmac` with SHA-1 and 4,096 rounds. The

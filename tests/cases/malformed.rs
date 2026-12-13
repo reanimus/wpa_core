@@ -72,6 +72,22 @@ fn rejects_mandatory_pmf_and_invalid_extensions() {
 }
 
 #[test]
+fn optional_group_management_cipher_requires_pmf_capability() {
+    let mut ie = CCMP.station_ie().to_vec();
+    ie[20] = 0x80; // Management frame protection capable but not required.
+    ie.extend_from_slice(&[0, 0, 0, 0x0f, 0xac, 6]); // No PMKIDs, BIP-CMAC-128.
+    ie[1] += 6;
+    assert_eq!(CCMP.validate_ap(&ie, None), Ok(()));
+
+    ie[20] = 0;
+    assert_eq!(CCMP.validate_ap(&ie, None), Err(ConfigError::MalformedIe));
+    ie[20] = 0x80;
+    ie.pop();
+    ie[1] -= 1;
+    assert_eq!(CCMP.validate_ap(&ie, None), Err(ConfigError::MalformedIe));
+}
+
+#[test]
 fn message_1_flags_nonce_iv_and_rsc() {
     let mut d = Driver::new(CCMP);
     let m1 = fixture(CCMP, "m1");
@@ -105,7 +121,7 @@ fn truncation_and_unrelated_packets_preserve_service() {
         d.discard(&bad);
         d.discard(&[0; MAX_EAPOL_LEN + 1]);
         let mut corrupt = input.clone();
-        corrupt[81] ^= 42;
+        corrupt[81] ^= 0x2a;
         d.discard(&corrupt);
         assert!(d.core.ready());
         d.renew();

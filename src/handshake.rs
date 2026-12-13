@@ -12,25 +12,34 @@ use crate::{Association, Cipher, Failure, Mode, NonceSource};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+/// Maximum distinct group keys remembered per association to prevent reinstallation.
 pub const GTK_HISTORY_CAPACITY: usize = 16;
 
+/// The traffic protected by a key or affected by a Michael MIC failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyType {
+    /// Unicast traffic between the station and its AP.
     Pairwise,
+    /// Broadcast and multicast traffic from the AP.
     Group,
 }
 
 /// Borrowed from a pending installation. The RSC is in EAPOL wire order.
 pub struct InstallKey {
+    /// Which traffic this key protects.
     pub kind: KeyType,
+    /// The cipher negotiated during association.
     pub cipher: Cipher,
+    /// Driver key slot. Pairwise keys always use zero.
     pub index: u8,
+    /// Initial receive sequence counter in EAPOL wire order.
     pub rsc: [u8; 8],
     material: Zeroizing<[u8; 32]>,
 }
 
 impl InstallKey {
     /// Temporal key followed, for TKIP only, by station Tx MIC and station Rx MIC.
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.material[..self.cipher.key_len()]
     }
@@ -73,10 +82,10 @@ impl History {
     fn install(
         &mut self,
         cipher: Cipher,
-        gtk: Gtk<'_>,
+        gtk: &Gtk<'_>,
         rsc: [u8; 8],
     ) -> Result<Option<InstallKey>, Failure> {
-        if self.entries.iter().flatten().any(|old| old.matches(&gtk)) {
+        if self.entries.iter().flatten().any(|old| old.matches(gtk)) {
             return Ok(None);
         }
         // Never evict: an old GTK can be replayed in a new, authenticated
@@ -187,7 +196,7 @@ impl Exchange {
 
     pub fn on_eapol_key_frame(
         &mut self,
-        frame: KeyFrameRx<'_>,
+        frame: &KeyFrameRx<'_>,
         source: &mut impl NonceSource,
     ) -> Result<Option<Update>, Failure> {
         let Some(message) = frame.validate(self.mode) else {
@@ -196,18 +205,20 @@ impl Exchange {
         if self.replay.is_some_and(|last| frame.replay <= last) {
             return Ok(None);
         }
-        if message == Message::One {
+        let kind = match message {
             // Never advance authenticated replay state based on M1.
-            return self.handle_message_1(&frame, source).map(Some);
-        }
+            Message::One => return self.handle_message_1(frame, source).map(Some),
+            Message::Three => KeyType::Pairwise,
+            Message::Group => KeyType::Group,
+        };
         let (ptk, anonce) = match &self.state {
             State::AwaitingMsg1 => return Ok(None),
-            State::AwaitingMsg3 { .. } if message == Message::Group => return Ok(None),
+            State::AwaitingMsg3 { .. } if kind == KeyType::Group => return Ok(None),
             State::AwaitingMsg3 { ptk, anonce, .. } | State::KeysInstalled { ptk, anonce } => {
                 (ptk, anonce)
             }
         };
-        if message == Message::Three && frame.nonce != &**anonce {
+        if kind == KeyType::Pairwise && frame.nonce != &**anonce {
             return Ok(None);
         }
         // Fuchsia f4a27ce7735 backport. A dropped M3 leaves AwaitingMsg3
@@ -217,40 +228,14 @@ impl Exchange {
             return Ok(None);
         }
 
-        let pairwise = message == Message::Three;
         let mut scratch = Zeroizing::new([0; MAX_DATA]);
-        // WPA1 M3 is plaintext. WPA1 group data is encrypted even though
-        // the Encrypted Key Data bit is clear.
-        let plain = if self.mode.legacy() && pairwise {
-            frame.data
-        } else {
-            let decrypted = match self.mode.cipher() {
-                Cipher::Ccmp128 => unwrap_aes(ptk.kek(), frame.data, &mut scratch[..]),
-                Cipher::Tkip => unwrap_rc4(ptk.kek(), frame.iv, frame.data, &mut scratch[..]),
-            };
-            let Some(plain) = decrypted else {
-                return Ok(None);
-            };
-            plain
+        let gtk = match self.extract_key_data(frame, kind, ptk, &mut scratch[..]) {
+            Ok(gtk) => gtk,
+            Err(KeyDataError::Malformed) => return Ok(None),
+            Err(KeyDataError::Mismatch) => return Err(Failure::ProtectionMismatch),
         };
 
-        let gtk = if self.mode.legacy() && !pairwise {
-            if plain.len() != self.mode.cipher().key_len() {
-                return Ok(None);
-            }
-            Some(Gtk {
-                index: frame.key_index(),
-                bytes: plain,
-            })
-        } else {
-            match self.protection.extract(self.mode, plain, pairwise) {
-                Ok(gtk) => gtk,
-                Err(KeyDataError::Malformed) => return Ok(None),
-                Err(KeyDataError::Mismatch) => return Err(Failure::ProtectionMismatch),
-            }
-        };
-
-        let update = if pairwise {
+        let update = if kind == KeyType::Pairwise {
             let reply = frame.message_4(self.mode, ptk);
             if matches!(self.state, State::KeysInstalled { .. }) {
                 // A repeated M3 must carry the original GTK, even following
@@ -275,14 +260,14 @@ impl Exchange {
                 };
                 let key = InstallKey::new(KeyType::Pairwise, self.mode.cipher(), 0, rsc, ptk.tk());
                 let group = match gtk {
-                    Some(gtk) => self.history.install(self.mode.cipher(), gtk, frame.rsc)?,
+                    Some(gtk) => self.history.install(self.mode.cipher(), &gtk, frame.rsc)?,
                     None => None,
                 };
                 let State::AwaitingMsg3 {
                     mut ptk, anonce, ..
                 } = core::mem::replace(&mut self.state, State::AwaitingMsg1)
                 else {
-                    unreachable!()
+                    unreachable!("a verified first M3 requires a pending PTK")
                 };
                 // Future exchanges need only the KCK and KEK. The queued
                 // pairwise installation now owns the temporal key.
@@ -297,7 +282,7 @@ impl Exchange {
             }
         } else {
             let Some(gtk) = gtk else { return Ok(None) };
-            let key = self.history.install(self.mode.cipher(), gtk, frame.rsc)?;
+            let key = self.history.install(self.mode.cipher(), &gtk, frame.rsc)?;
             Update::Group {
                 reply: frame.group_reply(self.mode, ptk),
                 key,
@@ -305,6 +290,38 @@ impl Exchange {
         };
         self.replay = Some(frame.replay);
         Ok(Some(update))
+    }
+
+    // As in f33's group_key supplicant, extract key data only after MIC verification.
+    fn extract_key_data<'a>(
+        &self,
+        frame: &KeyFrameRx<'a>,
+        kind: KeyType,
+        ptk: &Ptk,
+        scratch: &'a mut [u8],
+    ) -> Result<Option<Gtk<'a>>, KeyDataError> {
+        // WPA1 M3 is plaintext. WPA1 group data is encrypted even though
+        // the Encrypted Key Data bit is clear.
+        let plain = if self.mode.legacy() && kind == KeyType::Pairwise {
+            frame.data
+        } else {
+            match self.mode.cipher() {
+                Cipher::Ccmp128 => unwrap_aes(ptk.kek(), frame.data, scratch),
+                Cipher::Tkip => unwrap_rc4(ptk.kek(), frame.iv, frame.data, scratch),
+            }
+            .ok_or(KeyDataError::Malformed)?
+        };
+
+        if self.mode.legacy() && kind == KeyType::Group {
+            if plain.len() != self.mode.cipher().key_len() {
+                return Err(KeyDataError::Malformed);
+            }
+            return Ok(Some(Gtk {
+                index: frame.key_index(),
+                bytes: plain,
+            }));
+        }
+        self.protection.extract(self.mode, plain, kind)
     }
 
     // IEEE 802.11-2016 12.7.6.2–3. Some APs expect the old SNonce when
@@ -367,10 +384,7 @@ impl Exchange {
             .checked_add(1)
             .ok_or(Failure::CounterExhausted)?;
         Ok(Some(KeyFrameBuf::michael_failure(
-            self.mode,
-            ptk,
-            kind == KeyType::Pairwise,
-            next,
+            self.mode, ptk, kind, next,
         )))
     }
 }

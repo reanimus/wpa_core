@@ -21,33 +21,42 @@ use wpa_core::{
 /// A short, non-secret failure location for the caller to report.
 pub type Outcome = Result<(), &'static str>;
 
+/// A repeatable diagnostic using synthetic inputs.
+#[derive(Debug)]
 pub struct Case {
+    /// Short name suitable for a runner's progress display.
     pub label: &'static str,
     run: fn() -> Outcome,
 }
 
 impl Case {
+    /// Run the diagnostic with a fresh supplicant.
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of the first step that failed.
     pub fn run(&self) -> Outcome {
         (self.run)()
     }
 }
 
+/// All portable diagnostics in execution order.
 pub const CASES: &[Case] = &[
     Case {
         label: "WPA2 CCMP",
-        run: || exchange(&CCMP, &CCMP_ROAM, raw()),
+        run: || exchange(&CCMP, &CCMP_ROAM, &raw()),
     },
     Case {
         label: "WPA2 TKIP",
-        run: || exchange(&RSN_TKIP, &RSN_TKIP_ROAM, raw()),
+        run: || exchange(&RSN_TKIP, &RSN_TKIP_ROAM, &raw()),
     },
     Case {
         label: "WPA1 CCMP",
-        run: || exchange(&WPA_CCMP, &WPA_CCMP_ROAM, raw()),
+        run: || exchange(&WPA_CCMP, &WPA_CCMP_ROAM, &raw()),
     },
     Case {
         label: "WPA1 TKIP",
-        run: || exchange(&WPA_TKIP, &WPA_TKIP_ROAM, raw()),
+        run: || exchange(&WPA_TKIP, &WPA_TKIP_ROAM, &raw()),
     },
     Case {
         label: "PBKDF2",
@@ -284,7 +293,7 @@ fn established(t: &Trace, pmk: Pmk) -> Result<Driver, &'static str> {
     Ok(d)
 }
 
-fn exchange(t: &Trace, next: &Trace, pmk: Pmk) -> Outcome {
+fn exchange(t: &Trace, next: &Trace, pmk: &Pmk) -> Outcome {
     let key = || pmk.for_ssid(b"IEEE").map_err(|_| "SSID");
     let mut d = established(t, key()?)?;
     d.renew(t)?;
@@ -320,7 +329,7 @@ fn passphrase() -> Outcome {
         "KDF cancel",
     )?;
     let pmk = Pmk::derive(b"password", b"IEEE").map_err(|_| "derive")?;
-    exchange(&DERIVED, &DERIVED_ROAM, pmk)
+    exchange(&DERIVED, &DERIVED_ROAM, &pmk)
 }
 
 fn reject_and_retry() -> Outcome {

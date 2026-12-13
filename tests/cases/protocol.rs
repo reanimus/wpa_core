@@ -161,11 +161,12 @@ fn history_exhaustion_never_evicts_keys() {
     let mut d = Driver::new(CCMP);
     d.complete();
     for i in 0..GTK_HISTORY_CAPACITY - 1 {
+        let i = u8::try_from(i).unwrap();
         d.accept(&format!("rotation{i}"));
         d.expect_key(
             KeyType::Group,
-            (i % 4) as u8,
-            &[i as u8 + 1; 16],
+            i % 4,
+            &[i + 1; 16],
             vector("rotated_rsc").try_into().unwrap(),
         );
         d.confirm();
@@ -249,9 +250,9 @@ fn rejected_group_key_data_preserves_the_link_and_replay_counter() {
         // Keep both lengths and the MIC consistent so the truncated data
         // reaches the key unwrap and GTK parsers in each negotiated mode.
         group.pop();
-        let len = group.len();
-        group[2..4].copy_from_slice(&((len - 4) as u16).to_be_bytes());
-        group[97..99].copy_from_slice(&((len - 99) as u16).to_be_bytes());
+        let len = u16::try_from(group.len()).unwrap();
+        group[2..4].copy_from_slice(&(len - 4).to_be_bytes());
+        group[97..99].copy_from_slice(&(len - 99).to_be_bytes());
         resign(mode, &mut group, 100);
         d.discard(&group);
         assert!(d.core.ready());

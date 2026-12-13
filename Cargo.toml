@@ -27,6 +27,7 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 rc4 = { version = "0.2", default-features = false, features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6", default-features = false }
+thiserror = { version = "2", default-features = false }
 zeroize = { version = "1.9.1", default-features = false }
 
 [dev-dependencies]

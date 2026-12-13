@@ -3,10 +3,11 @@
 // found in the LICENSE file.
 
 // Adapted from wlan-eapol and the wlan-rsn 12.7.2 and per-message validators.
-use crate::{Cipher, Mode, crypto::Ptk};
+use crate::{Cipher, KeyType, Mode, crypto::Ptk};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+/// Maximum input size in bytes, including any link-layer padding.
 pub const MAX_EAPOL_LEN: usize = 512;
 pub(crate) const MAX_DATA: usize = MAX_EAPOL_LEN - HEADER;
 const HEADER: usize = 99;
@@ -67,8 +68,8 @@ impl<'a> KeyFrameRx<'a> {
         }
         // Bound all key fields by the declared PDU before reading them. Even
         // the length field itself must not come from link-layer padding.
-        let body_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
-        let pdu = buf.get(..4 + body_len)?;
+        let body_len = u16::from_be_bytes([buf[2], buf[3]]);
+        let pdu = buf.get(..usize::from(body_len.checked_add(4)?))?;
         let (header, payload) = pdu.split_at_checked(HEADER)?;
         let data_len = usize::from(u16::from_be_bytes([header[97], header[98]]));
         let data = payload.get(..data_len)?;
@@ -91,7 +92,7 @@ impl<'a> KeyFrameRx<'a> {
         {
             return None;
         }
-        let len = u16::from_be_bytes([self.pdu[7], self.pdu[8]]) as usize;
+        let len = usize::from(u16::from_be_bytes([self.pdu[7], self.pdu[8]]));
         let expected = mode.cipher().key_len();
         let flags = self.info & !VERSION;
         // Exact masks also reject Request, Error, SMK and reserved bits.
@@ -185,18 +186,24 @@ impl KeyFrameBuf {
         nonce: &[u8; 32],
         data: &[u8],
     ) -> Self {
+        fn wire_len(len: usize) -> [u8; 2] {
+            u16::try_from(len)
+                .expect("outgoing lengths are bounded by the M2 buffer")
+                .to_be_bytes()
+        }
+
         let len = HEADER + data.len();
         let mut bytes = Zeroizing::new([0; HEADER + 24]);
         bytes[..2].copy_from_slice(&[version, KEY]);
-        bytes[2..4].copy_from_slice(&((len - 4) as u16).to_be_bytes());
+        bytes[2..4].copy_from_slice(&wire_len(len - 4));
         bytes[4] = mode.descriptor();
         bytes[5..7].copy_from_slice(&(flags | mode.version()).to_be_bytes());
         if mode.legacy() && flags & REQUEST == 0 {
-            bytes[7..9].copy_from_slice(&(mode.cipher().key_len() as u16).to_be_bytes());
+            bytes[7..9].copy_from_slice(&wire_len(mode.cipher().key_len()));
         }
         bytes[9..17].copy_from_slice(&replay.to_be_bytes());
         bytes[17..49].copy_from_slice(nonce);
-        bytes[97..99].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        bytes[97..99].copy_from_slice(&wire_len(data.len()));
         bytes[HEADER..len].copy_from_slice(data);
         let mic = ptk.mic(&[&bytes[..len]]);
         bytes[MIC_OFFSET..MIC_END].copy_from_slice(&mic);
@@ -204,8 +211,11 @@ impl KeyFrameBuf {
     }
 
     // Backport of Fuchsia a1aa892e05a, IEEE 802.11-2020 12.7.2, 12.5.2.4.
-    pub fn michael_failure(mode: Mode, ptk: &Ptk, pairwise: bool, replay: u64) -> Self {
-        let flags = MIC | SECURE | ERROR | REQUEST | if pairwise { PAIRWISE } else { 0 };
+    pub fn michael_failure(mode: Mode, ptk: &Ptk, kind: KeyType, replay: u64) -> Self {
+        let mut flags = MIC | SECURE | ERROR | REQUEST;
+        if kind == KeyType::Pairwise {
+            flags |= PAIRWISE;
+        }
         Self::signed(mode, ptk, 1, replay, flags, &[0; 32], &[])
     }
 
@@ -259,5 +269,14 @@ mod tests {
         buf[3] = 0x62;
         buf[98] = 4;
         assert!(KeyFrameRx::parse(&buf).is_none());
+    }
+
+    #[test]
+    fn declared_length_including_header_must_fit_on_16_bit_targets() {
+        let mut buf = frame();
+        for len in u16::MAX - 3..=u16::MAX {
+            buf[2..4].copy_from_slice(&len.to_be_bytes());
+            assert!(KeyFrameRx::parse(&buf).is_none());
+        }
     }
 }

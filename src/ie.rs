@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 // Adapted from wlan-common's rsn/rsne and wpa modules and wlan-rsn key_data.
-use crate::Pmk;
+use crate::{KeyType, Pmk};
+use thiserror::Error;
 
 const RSN: u8 = 48;
 const VENDOR: u8 = 221;
@@ -15,7 +16,9 @@ const PSK: u8 = 2;
 /// The selected pairwise and group data cipher. Both must be the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cipher {
+    /// CCMP with a 128-bit temporal key.
     Ccmp128,
+    /// Legacy TKIP with separate transmit and receive MIC keys.
     Tkip,
 }
 
@@ -38,11 +41,15 @@ impl Cipher {
 /// The caller explicitly selects one PSK mode. There is no fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// RSN with the PSK authentication suite.
     Wpa2(Cipher),
+    /// Legacy WPA with a separate group key exchange.
     Wpa1(Cipher),
 }
 
 impl Mode {
+    /// Return the negotiated cipher shared by pairwise and group keys.
+    #[must_use]
     pub const fn cipher(self) -> Cipher {
         match self {
             Self::Wpa1(c) | Self::Wpa2(c) => c,
@@ -54,6 +61,7 @@ impl Mode {
     }
 
     /// Complete station WPA IE or RSNE for the association request and message 2.
+    #[must_use]
     pub fn station_ie(self) -> &'static [u8] {
         const fn rsne(c: u8) -> [u8; 22] {
             [
@@ -79,8 +87,14 @@ impl Mode {
     }
 
     /// Check a complete, length-prefixed AP security IE and optional RSNXE.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::MalformedIe`] or [`ConfigError::InvalidRsnxe`] for
+    /// invalid elements and [`ConfigError::UnsupportedMode`] for incompatible
+    /// security parameters.
     pub fn validate_ap(self, ie: &[u8], rsnxe: Option<&[u8]>) -> Result<(), ConfigError> {
-        use ConfigError::*;
+        use ConfigError::{InvalidRsnxe, MalformedIe, UnsupportedMode};
         if let Some(xe) = rsnxe
             && (self.legacy()
                 || !(3..=18).contains(&xe.len())
@@ -138,22 +152,18 @@ impl Mode {
         if read_u16(&mut body)? != 0 {
             return Err(UnsupportedMode);
         }
-        if !body.is_empty() && !(caps & 0x80 != 0 && body.len() == 4 && body.starts_with(&RSN_OUI))
-        {
-            return Err(MalformedIe);
+        if body.is_empty() || (caps & 0x80 != 0 && body.len() == 4 && body.starts_with(&RSN_OUI)) {
+            Ok(())
+        } else {
+            Err(MalformedIe)
         }
-        Ok(())
     }
 }
 
 fn read_u16(bytes: &mut &[u8]) -> Result<u16, ConfigError> {
-    Ok(u16::from_le_bytes(
-        bytes
-            .split_off(..2)
-            .ok_or(ConfigError::MalformedIe)?
-            .try_into()
-            .unwrap(),
-    ))
+    let (value, rest) = bytes.split_first_chunk().ok_or(ConfigError::MalformedIe)?;
+    *bytes = rest;
+    Ok(u16::from_le_bytes(*value))
 }
 
 fn require_suite(bytes: &mut &[u8], suite: [u8; 4]) -> Result<(), ConfigError> {
@@ -170,14 +180,29 @@ fn require_suite(bytes: &mut &[u8], suite: [u8; 4]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A credential or AP configuration could not be used for association.
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 pub enum ConfigError {
+    /// The station and AP need distinct, nonzero unicast addresses.
+    #[error("invalid station or AP address")]
     InvalidAddress,
+    /// The advertised WPA or RSN element has an invalid length or layout.
+    #[error("malformed WPA or RSN element")]
     MalformedIe,
+    /// The AP and the requested PSK mode have incompatible parameters.
+    #[error("incompatible AP security parameters")]
     UnsupportedMode,
+    /// The RSNXE is malformed or was supplied for WPA1.
+    #[error("invalid RSN extension element")]
     InvalidRsnxe,
+    /// A passphrase must contain 8–63 printable ASCII bytes.
+    #[error("passphrase must contain 8–63 printable ASCII bytes")]
     InvalidPassphrase,
+    /// The SSID is outside 1–32 bytes or differs from the PMK's binding.
+    #[error("invalid SSID length or PMK binding")]
     InvalidSsid,
+    /// The caller stopped key derivation before completion.
+    #[error("key derivation cancelled")]
     Cancelled,
 }
 
@@ -193,6 +218,11 @@ pub struct Association {
 impl Association {
     /// Supply unicast addresses and the complete AP elements including ID and length.
     /// Use [`Mode::station_ie`] for the station's association request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidAddress`] for identical, zero or multicast
+    /// addresses. Propagates element errors from [`Mode::validate_ap`].
     pub fn new(
         mode: Mode,
         station: [u8; 6],
@@ -245,9 +275,9 @@ impl Protection {
         &self,
         mode: Mode,
         mut data: &'a [u8],
-        pairwise: bool,
+        kind: KeyType,
     ) -> Result<Option<Gtk<'a>>, KeyDataError> {
-        use KeyDataError::*;
+        use KeyDataError::{Malformed, Mismatch};
         let mut ie = None;
         let mut xe = None;
         let mut gtk = None;
@@ -300,9 +330,9 @@ impl Protection {
             }
         }
         let advertised_ie = &self.ie[..self.ie[1] as usize + 2];
-        let advertised_xe = (self.xe[0] == RSNXE).then(|| &self.xe[..self.xe[1] as usize + 2]);
-        if (pairwise || ie.is_some() || xe.is_some())
-            && (ie != Some(advertised_ie) || xe != advertised_xe)
+        let advertised_rsnxe = (self.xe[0] == RSNXE).then(|| &self.xe[..self.xe[1] as usize + 2]);
+        if (kind == KeyType::Pairwise || ie.is_some() || xe.is_some())
+            && (ie != Some(advertised_ie) || xe != advertised_rsnxe)
         {
             return Err(Mismatch);
         }
@@ -334,12 +364,12 @@ mod tests {
         // element to a partial OUI, selector, GTK header or key instead.
         let mut kde = [0xa5; 24];
         kde[..8].copy_from_slice(&[VENDOR, 22, 0, 15, 172, 1, 1, 0]);
-        let gtk = ap.extract(mode, &kde, false).unwrap().unwrap();
+        let gtk = ap.extract(mode, &kde, KeyType::Group).unwrap().unwrap();
         assert_eq!((gtk.index, gtk.bytes), (1, &kde[8..]));
         for declared in 0..22 {
             kde[1] = declared;
             assert!(matches!(
-                ap.extract(mode, &kde, false),
+                ap.extract(mode, &kde, KeyType::Group),
                 Err(KeyDataError::Malformed)
             ));
         }

@@ -1,6 +1,6 @@
 # wpa_core
 
-**wpa_core** is a pure-Rust WPA/WPA2-Personal supplicant derived from Fuscia's
+**wpa_core** is a pure-Rust WPA/WPA2-Personal supplicant derived from Fuchsia's
 wireless stack. Unlike the upstream stack, this crate is designed to be
 used in `no_std` environments (though `alloc` is still required).
 
