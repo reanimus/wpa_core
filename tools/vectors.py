@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate wpa_core's own deterministic Personal-mode test corpus.
+"""Generate wpa_core's own deterministic Personal and OWE test corpus.
 
 Python 3 and cryptography >= 46. This tool uses only its inputs below.
 All key material is public test data. Never use these values on a network.
@@ -12,9 +12,10 @@ from pathlib import Path
 
 from cryptography.hazmat.decrepit.ciphers.algorithms import ARC4
 from cryptography.hazmat.primitives import cmac
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 from cryptography.hazmat.primitives.hashes import SHA256
-from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 from cryptography.hazmat.primitives.keywrap import aes_key_wrap
 
 OUTPUT = Path(__file__).resolve().parents[1] / "tests/vectors.txt"
@@ -146,12 +147,32 @@ def sae_exchange(name, direct, ap):
     return values
 
 
+def owe_exchange(name):
+    # RFC 8110 sections 4.3 and 4.4. The fixed labels exercise leading zero
+    # octets in both the station public key and the shared secret.
+    client_index, ap_index = (757, 55) if name == "owe" else (36, 217)
+    private = sample(f"{name}/station/{client_index}")
+    client = ec.derive_private_key(int.from_bytes(private, "big"), ec.SECP256R1())
+    peer = ec.derive_private_key(int.from_bytes(sample(f"{name}/ap/{ap_index}"), "big"),
+                                 ec.SECP256R1())
+    c = coord(client.public_key().public_numbers().x)
+    a = coord(peer.public_key().public_numbers().x)
+    group = struct.pack("<H", 19)
+    shared = peer.exchange(ec.ECDH(), client.public_key())
+    assert c[0] == shared[0] == 0
+    pmk = HKDF(SHA256(), length=32, salt=c + a + group, info=b"OWE Key Generation").derive(shared)
+    return dict(private=private, pmk=pmk, pmkid=hashlib.sha256(c + a).digest()[:16],
+                request_dh=element(255, b"\x20" + group + c),
+                response_dh=element(255, b"\x20" + group + a))
+
+
 class Suite:
     def __init__(self, name, *, legacy=False, tkip=False, pmk=PMK, ap=AP, attempt=0):
         self.name = name
         self.roam = ap == ROAM_AP
         self.legacy = legacy
         self.tkip = tkip
+        self.akm = None
         self.descriptor = 1 if tkip else 2
         self.width = 32 if tkip else 16
         # Match the test nonce callback across successive associations.
@@ -192,7 +213,9 @@ class Suite:
                              nonce, iv, rsc, len(data))
         packet = bytearray(header + data)
         if info & 0x100:
-            if self.descriptor in (0, 3):
+            if self.akm == 18:
+                mic = hmac.digest(self.derived[:16], packet, "sha256")
+            elif self.descriptor in (0, 3):
                 mac = cmac.CMAC(algorithms.AES(self.derived[:16]))
                 mac.update(bytes(packet))
                 mic = mac.finalize()
@@ -271,15 +294,19 @@ class Suite:
 class ProtectedSuite(Suite):
     def __init__(self, name, akm, *, direct=False, ap=AP, cached_sae=None):
         super().__init__(name, ap=ap, attempt=int(ap == ROAM_AP or cached_sae is not None))
-        self.descriptor = {2: 2, 6: 3, 8: 0}[akm]
+        self.descriptor = {2: 2, 6: 3, 8: 0, 18: 0}[akm]
         self.akm = akm
         self.extension = element(244, b"\x20") if direct else b""
         self.sae = {}
+        self.owe = {}
         if akm != 2:
             pmk = PMK
             if akm == 8:
                 self.sae = cached_sae if cached_sae is not None else sae_exchange(name, direct, ap)
                 pmk = self.sae["pmk"]
+            elif akm == 18:
+                self.owe = owe_exchange(name)
+                pmk = self.owe["pmk"]
             context = b"".join(sorted([STA, ap]) + sorted([self.snonce, self.anonce]))
             self.derived = sha256_kdf(pmk, b"Pairwise key expansion", context, 48)
 
@@ -290,10 +317,14 @@ class ProtectedSuite(Suite):
 
     def exchange(self):
         result = super().exchange()
-        result.update(self.sae)
-        if self.sae:
-            pmkid = element(221, RSN + b"\x04" + self.sae["pmkid"])
+        result.update(self.sae or self.owe)
+        if self.owe:
+            result["request"] = self.ie() + result.pop("request_dh")
+            result["response"] = result["ie"] + result.pop("response_dh")
+        if self.sae or self.owe:
+            pmkid = element(221, RSN + b"\x04" + result["pmkid"])
             result["m1"] = self.frame(0x88, 1, self.width, nonce=self.anonce, data=pmkid)
+        if self.sae:
             # With driver PMKSA caching the association request and M2 carry
             # one PMKID inside the RSNE. The H2E extension follows the RSNE.
             body = self.ie()[2:] + struct.pack("<H", 1) + self.sae["pmkid"]
@@ -334,6 +365,8 @@ class ProtectedSuite(Suite):
         if self.roam:
             fields = ("ie", "gtk", "newgtk", "igtk", "newigtk", "ipn", "newipn", "ptk",
                       "m1", "m2", "m3", "m4", "rekey", "rekey_reply")
+            if self.owe:
+                fields += ("private", "pmk", "pmkid", "request", "response", "station")
             if self.sae:
                 fields += ("sta_rand", "sta_mask", "ap_rand", "ap_mask", "pmk", "pmkid",
                            "cached_station", "cached_m2")
@@ -372,7 +405,7 @@ def generate():
     # Return to AP A with its original ANonce but a fresh station nonce.
     add(Suite("derived_return", pmk=password_key, attempt=2))
     for name, akm, direct in [("pmf", 2, False), ("psk256", 6, False),
-                              ("sae", 8, False), ("h2e", 8, True)]:
+                              ("sae", 8, False), ("h2e", 8, True), ("owe", 18, False)]:
         first = ProtectedSuite(name, akm, direct=direct)
         add(first)
         add(ProtectedSuite(name + "_roam", akm, direct=direct, ap=ROAM_AP))

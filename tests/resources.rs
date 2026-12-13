@@ -180,7 +180,7 @@ fn measure_session(mode: Mode) {
     );
 }
 
-#[cfg(feature = "wpa3")]
+#[cfg(any(feature = "wpa3", feature = "owe"))]
 fn finish_protected_exchange(
     core: &mut Supplicant<impl wpa_core::NonceSource>,
     id: wpa_core::AssociationId,
@@ -348,4 +348,55 @@ fn sae_through_protected_rekey_needs_no_event_allocations() {
         assert_eq!(counts.allocated, 0);
         assert_eq!(counts.freed, 0);
     }
+}
+
+#[cfg(feature = "owe")]
+#[test]
+fn owe_connection_and_roam_need_no_event_allocations() {
+    use wpa_core::Owe;
+    let target = roam_ap();
+    let trace = |name: &str| {
+        ["ie", "private", "request", "response", "m1", "m3", "rekey"]
+            .map(|field| vector(&format!("{name}_{field}")))
+    };
+    let first = trace("owe");
+    let next = trace("owe_roam");
+    let mut nonce: [u8; 32] = vector("snonce").try_into().unwrap();
+    let mut core = Supplicant::new(|out: &mut [u8; 32]| {
+        *out = nonce;
+        nonce[0] ^= 1;
+        Ok(())
+    })
+    .unwrap();
+
+    STATS.set(Counts {
+        enabled: true,
+        ..Counts::default()
+    });
+    let mut previous = None;
+    for (peer, [ie, private, request, response, m1, m3, rekey], now) in
+        [(AP, &first, 0), (target, &next, 2)]
+    {
+        let mut source = |out: &mut [u8; 32]| {
+            out.copy_from_slice(private);
+            Ok(())
+        };
+        let owe = Owe::new(STA, peer, b"Enhanced\0Open", ie, None, &mut source).unwrap();
+        assert_eq!(owe.association_ies().as_slice(), request);
+        let id = if let Some(old) = previous {
+            let id = core.begin_owe_roam(old, owe, now).unwrap();
+            core.confirm_owe_roam(id, peer, response, now).unwrap();
+            id
+        } else {
+            let association = owe.on_association_response(peer, response).unwrap();
+            core.start(association, now).unwrap()
+        };
+        assert_eq!(core.receive(id, m1, now), Ok(Disposition::Accepted));
+        finish_protected_exchange(&mut core, id, m3, rekey, now);
+        previous = Some(id);
+    }
+    core.cancel(previous.unwrap()).unwrap();
+    let counts = STATS.replace(Counts::default());
+    assert_eq!(counts.allocated, 0);
+    assert_eq!(counts.freed, 0);
 }

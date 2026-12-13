@@ -110,6 +110,11 @@ pub const CASES: &[Case] = &[
         label: "WPA3 SAE H2E",
         run: protected::sae_h2e,
     },
+    #[cfg(feature = "owe")]
+    Case {
+        label: "Enhanced Open OWE",
+        run: protected::owe,
+    },
 ];
 
 const STA: [u8; 6] = [0x02, 0xca, 0x11, 0xab, 0x1e, 0x01];

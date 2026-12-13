@@ -10,6 +10,7 @@ description = "Standalone no_std checks for wpa_core using public, synthetic tes
 default = []
 pmf = ["wpa_core/pmf"]
 wpa3 = ["pmf", "wpa_core/wpa3"]
+owe = ["pmf", "wpa_core/owe"]
 
 [dependencies]
 wpa_core = { path = ".." }

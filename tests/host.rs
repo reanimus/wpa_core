@@ -194,6 +194,12 @@ fn resign(mode: Mode, bytes: &mut [u8], replay: u64) {
     bytes[9..17].copy_from_slice(&replay.to_be_bytes());
     bytes[81..97].fill(0);
     let mic: [u8; 16] = match mode.cipher() {
+        #[cfg(feature = "owe")]
+        Cipher::Ccmp128 if mode == Mode::Owe => {
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&ptk[..16]).unwrap();
+            mac.update(bytes);
+            mac.finalize().into_bytes()[..16].try_into().unwrap()
+        }
         #[cfg(feature = "pmf")]
         Cipher::Ccmp128 if matches!(bytes[6] & 7, 0 | 3) => {
             let mut mac = cmac::Cmac::<aes::Aes128>::new_from_slice(&ptk[..16]).unwrap();
@@ -289,6 +295,9 @@ fn wrong_credential_does_not_install() {
 mod lifecycle;
 #[path = "cases/malformed.rs"]
 mod malformed;
+#[cfg(feature = "owe")]
+#[path = "cases/owe.rs"]
+mod owe;
 #[cfg(feature = "pmf")]
 #[path = "cases/pmf.rs"]
 mod pmf;

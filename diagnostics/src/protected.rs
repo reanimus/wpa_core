@@ -1,4 +1,4 @@
-//! PMF and SAE exchanges against the synthetic peer in tools/vectors.py.
+//! PMF, SAE and OWE exchanges against the synthetic peer in tools/vectors.py.
 use super::*;
 #[cfg(feature = "wpa3")]
 use wpa_core::{AuthFrameRx, DriverSae, PmksaCaching, PweMethod, Sae, SaeStatus};
@@ -35,6 +35,25 @@ pub(super) fn psk() -> Outcome {
 pub(super) fn psk_sha256() -> Outcome {
     static T: Protected = protected!("psk256", Mode::Wpa2PmfSha256);
     exchange(&T, config(&T.trace, raw())?)
+}
+
+#[cfg(feature = "owe")]
+pub(super) fn owe() -> Outcome {
+    static T: Protected = protected!("owe", Mode::Owe);
+    let mut source = |out: &mut [u8; 32]| {
+        *out = *vector!("owe_private");
+        Ok(())
+    };
+    let request = wpa_core::Owe::new(STA, AP, b"Enhanced\0Open", T.trace.ie, None, &mut source)
+        .map_err(|_| "OWE setup")?;
+    check(
+        request.association_ies() == vector!("owe_request"),
+        "OWE public key",
+    )?;
+    let association = request
+        .on_association_response(AP, vector!("owe_response"))
+        .map_err(|_| "OWE response")?;
+    exchange(&T, association)
 }
 
 fn install_igtk(d: &mut Driver, slot: u16, ipn: &[u8; 6], bytes: &[u8; 16]) -> Outcome {
