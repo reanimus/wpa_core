@@ -1,0 +1,13 @@
+[package]
+name = "wpa_core_diagnostics"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+publish = false
+description = "Standalone no_std checks for wpa_core using public, synthetic test credentials"
+
+[dependencies]
+wpa_core = { path = ".." }
+
+[build-dependencies]
+hex = "0.4"
