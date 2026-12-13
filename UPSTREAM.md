@@ -6,9 +6,13 @@
 The port began with verbatim copies of selected Rust modules and tests from
 Fuchsia’s WLAN stack. They were adapted in place under
 [src/connectivity/wlan/lib](src/connectivity/wlan/lib), preserving upstream
-paths, copyright notices, the [BSD-2-Clause license](LICENSE) and the
-[patent grant](PATENTS). See the
+paths and copyright notices. See the
 [source and API map](PORTING.md#source-and-api-map).
+
+Modifications and original code contributed to `wpa_core` are distributed
+under the [BSD-2-Clause license](LICENSE). The accompanying
+[PATENTS file](PATENTS) reproduces Google’s upstream patent grant, subject
+to its original scope and conditions.
 
 Unit tests retain IEEE and RFC examples from Fuchsia. The project generates
 [its own BSD-2-Clause fixtures](tests/vectors.txt) from synthetic inputs
