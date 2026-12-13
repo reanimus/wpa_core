@@ -16,8 +16,8 @@ with [tools/vectors.py](tools/vectors.py).
 
 ## Local changes from f33
 
-- **Scope.** Only the WPA/WPA2/WPA3-Personal client is ported. AP service,
-  Enterprise authentication and OWE are omitted.
+- **Scope.** The port covers WPA/WPA2/WPA3-Personal and OWE clients.
+  AP service and Enterprise authentication are omitted.
 - **Runtime.** The `no_std` + `alloc` adapter replaces FIDL with caller-driven
   events and explicit driver confirmations. It bounds queues and key histories.
 - **Cryptography.** RustCrypto replaces BoringSSL and Mundane. The port uses
@@ -31,6 +31,11 @@ with [tools/vectors.py](tools/vectors.py).
 - **Software SAE.** Passwords are limited to 1–63 bytes without identifiers.
   Anti-clogging tokens are limited to 254 bytes. Hash-to-element (H2E)
   commits use a token container.
+- **OWE.** The client retains f33’s group 19 exchange and limits data
+  ciphers to CCMP-128. It requires the OWE RSNE and a fresh public key in
+  each response, rejects reflected keys and checks an optional M1 PMKID
+  against [RFC 8110](https://www.rfc-editor.org/rfc/rfc8110.html#section-4.4).
+  OWE PMKSA caching is omitted.
 - **Protection.** The port adds WPA2 PSK-SHA256 (AKM 6), requires confirmation
   of management key installation and extends f33’s M3 check to the AP’s RSNXE.
 - **Recovery.** Authentication has a six-second deadline. The first applicable

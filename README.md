@@ -1,8 +1,8 @@
 # wpa_core
 
-**wpa_core** is a pure-Rust Personal Wi-Fi supplicant based off of Fuchsia's
-wireless stack. It has been modified to support `no_std` environments with
-`alloc` support and uses only Rust-native dependencies.
+**wpa_core** is a pure-Rust Wi-Fi supplicant for WPA/WPA2/WPA3-Personal
+and Wi-Fi Enhanced Open (OWE). It follows upstream Fuchsia releases,
+supports `no_std` with `alloc` and uses only Rust-native dependencies.
 
 ## Using wpa_core
 
@@ -13,23 +13,29 @@ authentication and key exchanges and indicates when the link is ready.
 Start with the [WPA2 walkthrough](INTEGRATION.md). It shows how to prepare
 an association, handle driver requests and decide when to allow traffic.
 The guide also covers [roaming](INTEGRATION.md#roaming),
-[protected management frames](INTEGRATION.md#protected-management-frames)
-and [WPA3 authentication](INTEGRATION.md#wpa3-authentication).
+[protected management frames](INTEGRATION.md#protected-management-frames),
+[WPA3 authentication](INTEGRATION.md#wpa3-authentication) and
+[Enhanced Open](INTEGRATION.md#enhanced-open-owe).
 
 ## Supported configurations
 
-| Cargo feature | Personal authentication | Data cipher |
+| Cargo feature | Security mode | Data cipher |
 | --- | --- | --- |
 | Default | WPA or WPA2 with a pre-shared key (PSK) | CCMP-128 or TKIP |
 | `pmf` | WPA2 with PSK or PSK-SHA256 and required PMF | CCMP-128 |
 | `wpa3` | WPA3 with SAE group 19 and required PMF | CCMP-128 |
+| `owe` | Enhanced Open with OWE group 19 and required PMF | CCMP-128 |
 
 Choose one mode per connection. There is no automatic fallback on transition
 networks. WPA1 and TKIP are available for legacy compatibility.
 
-**PMF and WPA3 have yet to be tested.** Both require a driver that enforces
-management frame protection. `wpa3` includes `pmf` and requires a 32-bit or
-64-bit target for P-256.
+**PMF, WPA3 and OWE have synthetic test coverage only.** All three
+still need hardware testing and require a driver that enforces
+management frame protection. `wpa3` and `owe` each enable `pmf` and
+require a 32-bit or 64-bit target for P-256.
+
+OWE encrypts the wireless link without a password. It does not
+[authenticate the access point](https://www.rfc-editor.org/rfc/rfc8110.html#section-7).
 
 The client supports ordinary reassociation. With `wpa3`, a driver can
 [supply a cached SAE key](INTEGRATION.md#driver-managed-sae-and-pmksa-caching)
@@ -37,11 +43,8 @@ that it owns.
 
 ## Out of scope
 
-This crate does not implement 802.11r as upstream does not.
-
-Enterprise authentication, AP service, and OWE are currently not ported.
-Enterprise authentication and AP service are not a priority as this crate
-is largely client focused at the moment.
+802.11r fast transition, Enterprise authentication and AP service remain
+outside the current client port.
 
 ## Build and verify
 
@@ -60,6 +63,8 @@ These additional checks use rustfmt and Clippy.
 
 ```sh
 cargo test --workspace --locked --features pmf
+cargo test --workspace --locked --features wpa3
+cargo test --workspace --locked --features owe
 cargo test --workspace --locked --all-features
 cargo test --workspace --release --locked --all-features
 cargo test --release --locked --all-features --test resources -- --nocapture
@@ -79,9 +84,9 @@ inputs and distributed under BSD-2-Clause. To verify it independently, use
 
 The source checkout includes `wpa_core_diagnostics`, an unpublished
 `no_std` crate for [testing a target without a radio](INTEGRATION.md#portable-diagnostics).
-The workspace tests run each case twice. There are 12 default cases, 14
-with `pmf` and 16 with `wpa3`. Its fixed nonces and synthetic credentials
-must never reach a real network.
+The workspace tests run each case twice. The 12 default cases grow to 14
+with `pmf`, 15 with `owe`, 16 with `wpa3` and 17 with all features.
+Keep fixed nonces and synthetic credentials off real networks.
 
 ## Releases
 

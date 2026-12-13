@@ -1,7 +1,8 @@
 # Integrating wpa_core
 
-Follow the five steps below for WPA2-Personal with CCMP-128. For
-[WPA3](#wpa3-authentication), replace step 2 with SAE authentication.
+Follow the five steps below for WPA2-Personal with CCMP-128.
+For [WPA3](#wpa3-authentication), replace step 2 with SAE authentication.
+For [Enhanced Open](#enhanced-open-owe), replace steps 2 and 3 with OWE.
 All [supported modes](#choosing-a-mode) use the same event loop after
 association.
 
@@ -182,6 +183,8 @@ errors preserve it. Further applicable failures extend it.
 
 ## Roaming
 
+For Enhanced Open, use the [OWE handoff](#roaming-with-owe) below.
+
 For PSK networks, keep the derived or SSID-bound `Pmk` in the profile.
 Pass `pmk.for_ssid(ssid)?` to `Association::new` for each connection,
 including the first. This gives the association its own copy after checking
@@ -216,25 +219,28 @@ There is no automatic fallback, including on WPA2/WPA3 transition networks.
 | Default | `Mode::Wpa1(Cipher::Ccmp128)` or `Mode::Wpa1(Cipher::Tkip)` | WPA IE only, pass `None` for the RSNXE |
 | `pmf` | `Mode::Wpa2Pmf` (PSK) or `Mode::Wpa2PmfSha256` (PSK-SHA256) | RSNE and optional RSNXE |
 | `wpa3` | `Mode::Wpa3(PweMethod::Loop)` or `Mode::Wpa3(PweMethod::Direct)`, selected by `Sae::new` or `DriverSae::new` | RSNE and optional RSNXE |
+| `owe` | `Mode::Owe`, prepared by `Owe::new` | RSNE and optional RSNXE |
 
 For PSK, use the selected mode and AP elements in
 [step 2](#2-prepare-the-association). For WPA3, obtain the `Association`
-from [SAE](#wpa3-authentication). A raw PSK cannot initiate WPA3.
+from [SAE](#wpa3-authentication). For Enhanced Open, obtain it from
+the [OWE association response](#enhanced-open-owe). Neither accepts a raw PSK.
 
 ## Protected management frames
 
 Enable `pmf` for WPA2 with required protected management frames (PMF).
-The `wpa3` feature includes it. Both are experimental and use CCMP-128.
+Both `wpa3` and `owe` include `pmf`. These three experimental features use
+CCMP-128 and have only been tested with synthetic peers.
 
 When `mode.requires_pmf()` is true, your driver must protect robust unicast
 management frames, apply BIP-CMAC-128 and replay checks to group management
 frames, and handle SA Query. The platform handles all management traffic
 after association.
 
-The AP must advertise PMF capability. A WPA3-only AP must also set the PMF
-Required bit. An AP advertising both PSK and SAE may omit that bit. The
-station still requires PMF. BIP-CMAC-128 must be advertised or implied by
-the RSNE default.
+The AP must advertise PMF capability. A WPA3-only or OWE AP must also set
+the PMF Required bit. This includes the OWE side of a transition network.
+An AP advertising both PSK and SAE may omit that bit. The station still
+requires PMF. BIP-CMAC-128 must be advertised or implied by the RSNE default.
 
 For `Action::InstallIgtk(key)`, install the 16 bytes from `key.bytes()` in
 `key.key_id` (4 or 5). Set the initial integrity packet number (IPN) from
@@ -329,18 +335,69 @@ The core discards EAPOL before the key arrives, then queues eligible frames
 until confirmation. An early `confirm_roam` returns `Error::NotReady`.
 Keep polling `tick` throughout. The same six-second deadline covers all steps.
 
+## Enhanced Open (OWE)
+
+Add `features = ["owe"]` on a 32-bit or 64-bit target with
+[PMF support](#protected-management-frames). You can enable this feature
+independently of `wpa3`. Opportunistic Wireless Encryption (OWE) protects
+the wireless link against passive listening. It uses no password and
+[does not authenticate the AP](https://www.rfc-editor.org/rfc/rfc8110.html#section-7).
+
+On a transition network, `OweTransition::parse(ie)` accepts one complete
+vendor IE, including ID and length. Treat the partner BSSID, SSID and
+optional operating class and channel as scan hints. Check the OWE AP's
+own advertisement. Never retry an OWE failure as an open connection.
+
+1. **Prepare a fresh exchange.** Call
+   `Owe::new(station, bssid, ssid, ap_rsne, ap_rsnxe, &mut rng)?` and keep
+   the returned `attempt`. Use the selected AP's exact 1–32 byte SSID and
+   [complete elements](#1-read-the-access-points-security-settings). Give
+   the attempt a `NonceSource` backed by a CSPRNG.
+2. **Request association.** Use 802.11 Open System authentication. Send
+   `attempt.association_ies()` unchanged in the association request. These
+   59 bytes contain the station RSNE and one Diffie-Hellman parameter
+   element for group 19 (P-256). Keep ordinary traffic blocked.
+3. **Check the response.** On driver success, call
+   `let config = attempt.on_association_response(actual_bssid, response_ies)?;`
+   with the reported BSSID and the complete response IE list, excluding
+   fixed fields. The response must contain an OWE RSNE and one group 19
+   public key. On rejection, timeout or error, discard the attempt and
+   [clean up the link](#disconnect-and-recover).
+4. **Start the four-way handshake.** Call
+   `let id = supplicant.start(config, now_ms)?;` and
+   [process events](#4-process-events-and-complete-driver-actions) with
+   that ID. Only the station RSNE goes into message 2. Wait for `ready()`
+   before allowing data.
+
+### Roaming with OWE
+
+Each association needs a fresh key exchange. OWE does not use the SAE
+PMKSA cache. Keep the station address and SSID and select a new BSSID.
+
+1. Prepare `target` with `Owe::new`. Copy the request with
+   `let ies = *target.association_ies();` before moving the attempt into
+   `supplicant.begin_owe_roam(old_id, target, now_ms)`.
+2. On success, use the returned `new_id`, block data, clear the old
+   driver keys and request reassociation with `&ies`. Keep calling `tick`.
+   The core discards early EAPOL until it receives the target's public key.
+3. On driver success, call
+   `supplicant.confirm_owe_roam(new_id, actual_bssid, response_ies, now_ms)?;`
+   and resume the event loop. On driver failure, cancel the new ID and
+   [clean up](#disconnect-and-recover). The usual [roaming](#roaming)
+   preflight checks and recovery rules apply.
+
 ## Timing and resource limits
 
 Bound driver waits so that the event loop can service timers and confirmations.
 
 | Limit | Behavior |
 | --- | --- |
-| Authentication | Finish before 6 seconds elapse from `start`, `begin_roam` or `begin_driver_sae_roam`, including reassociation. A clock regression forces recovery. |
+| Authentication | Finish before 6 seconds elapse from `start`, `begin_roam`, `begin_driver_sae_roam` or `begin_owe_roam`, including reassociation. A clock regression forces recovery. |
 | Driver confirmation | Confirm each action in under 1 second. A missed deadline forces recovery. |
 | M2 retries | Each accepted M1 permits one M2 and two retries, 1 second apart. A new M1 resets the count without extending the deadline. |
 | EAPOL | The core discards packets over 512 bytes, non-Key packets, malformed input and bad message integrity codes (MICs). An authenticated mismatch with the AP's advertised security settings forces recovery. |
 | Deferred input | Four packets can wait during reassociation or driver work. Overflow forces recovery. |
-| Actions | Three actions fit inline, or four with `pmf`. Only one can be in flight. SAE and protocol events need no further heap allocation. |
+| Actions | Three actions fit inline, or four with `pmf`. Only one can be in flight. SAE, OWE and protocol events need no further heap allocation. |
 | Key history | Each association retains 16 group keys (GTKs) and, with PMF, 16 management keys (IGTKs). A new identity beyond either limit forces recovery and reassociation. |
 
 ### Key installation and replay
@@ -381,5 +438,6 @@ of `run()`, which returns `Result<(), &'static str>`.
 
 These cases check transmitted bytes, key commands and readiness against
 a synthetic peer. With `wpa3`, each SAE case also checks an exchange with
-a simulated driver cache. Keep the fixed test nonces and credentials off
-live networks.
+a simulated driver cache. With `owe`, the additional case checks the
+association exchange and four-way handshake. Keep the fixed test nonces
+and credentials off live networks.
