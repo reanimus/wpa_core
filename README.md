@@ -1,6 +1,7 @@
 # wpa_core
 
-![Crates.io Version](https://img.shields.io/crates/v/wpa_core) ![docs.rs](https://img.shields.io/docsrs/wpa_core)
+[![Crates.io Version](https://img.shields.io/crates/v/wpa_core)](https://crates.io/crates/wpa_core)
+[![docs.rs](https://img.shields.io/docsrs/wpa_core)](https://docs.rs/wpa_core)
 
 **wpa_core** is a pure-Rust Wi-Fi supplicant for WPA/WPA2/WPA3-Personal
 and Wi-Fi Enhanced Open (OWE). It follows upstream Fuchsia releases,
