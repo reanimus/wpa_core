@@ -5,6 +5,7 @@ and Wi-Fi Enhanced Open (OWE). It follows upstream Fuchsia releases,
 supports `no_std` with `alloc` and uses only Rust-native dependencies.
 
 **This crate is experimental.** Treat it as unaudited.
+[Report security issues privately](SECURITY.md).
 
 ## Using wpa_core
 
@@ -92,7 +93,13 @@ Keep fixed nonces and synthetic credentials off real networks.
 
 ## Releases
 
-**wpa_core follows upstream Fuchsia releases.** The current baseline is
-[Fuchsia f33](UPSTREAM.md), with documented backports. The crate uses the
-same [BSD-2-Clause license](LICENSE). See [PORTING.md](PORTING.md) for the
-source layout and the release update procedure.
+**wpa_core follows upstream Fuchsia releases.** In `x.y.z`, `x.y` identifies
+the Fuchsia release and `z` is the local patch level. It starts at zero
+for each upstream release.
+
+An omitted minor version means zero. The current baseline,
+[Fuchsia f33](UPSTREAM.md), is equivalent to `f33.0`. The first release
+of the port is `33.0.0` and its first local patch would be `33.0.1`.
+
+The crate uses Fuchsia's [BSD-2-Clause license](LICENSE). See
+[PORTING.md](PORTING.md) for the source layout and update procedure.

@@ -18,6 +18,10 @@ Add `wpa_core` to your application's `Cargo.toml`.
 wpa_core = "33.0.0"
 ```
 
+This requirement also allows later minor releases such as `33.1.0`.
+To accept only local patches on the [f33.0 baseline](README.md#releases),
+use `wpa_core = "~33.0.0"`.
+
 Your platform owns the radio, packet protection and key installation.
 Give one event loop exclusive access to the supplicant.
 

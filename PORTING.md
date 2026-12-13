@@ -98,11 +98,20 @@ The portable crate wires the subtrees together with `#[path]` in `src/lib.rs`,
 ## Updating the release pin
 
 Compare the ported paths, tests, `LICENSE` and `PATENTS` against the new
-`releases/fNN` revision. Remove backport entries covered by the release
-and keep their regression tests. Update `[package.metadata.fuchsia]` in
-`Cargo.toml`, the README, the crate docs and [UPSTREAM.md](UPSTREAM.md)
-together. Run `python3 tools/check_upstream.py "$CHECKOUT"` against the
-new checkout to verify the revision, release branch, sources and notices.
+Fuchsia release. Remove backport entries covered by the release and keep
+their regression tests.
+
+In `Cargo.toml`, keep the upstream branch suffix in
+`[package.metadata.fuchsia]` exactly as Fuchsia spells it. For example,
+`releases/f33` uses `release = "f33"` even though the
+[crate version](README.md#releases) starts at `33.0.0`. Set the new
+revision and reset the local patch level to zero when moving to a new
+upstream release. For local patches, increment only the last component.
+
+Update `Cargo.lock`, the README, the [integration guide](INTEGRATION.md),
+the crate docs and [UPSTREAM.md](UPSTREAM.md) together. Run
+`python3 tools/check_upstream.py "$CHECKOUT"` against the new checkout to
+verify the revision, release branch, sources and notices.
 
 ## Verification
 

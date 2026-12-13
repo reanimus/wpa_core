@@ -14,7 +14,7 @@ repository = "https://github.com/reanimus/wpa_core"
 include = [
     "/src/**", "/tests/**", "/tools/vectors.py", "/tools/check_upstream.py",
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/INTEGRATION.md",
-    "/UPSTREAM.md", "/PORTING.md", "/LICENSE", "/PATENTS",
+    "/UPSTREAM.md", "/PORTING.md", "/SECURITY.md", "/LICENSE", "/PATENTS",
 ]
 
 [package.metadata.fuchsia]
