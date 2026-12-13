@@ -541,7 +541,7 @@ impl SaeHandshake for SaeHandshakeImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wlan_fcg_crypto::sae::MacAddr;
+    use crate::wlan_fcg_crypto::sae::{MacAddr, p256_order};
     use alloc::{vec, vec::Vec};
     use hex::FromHex;
 
@@ -640,11 +640,6 @@ mod tests {
 
         let result = process_commit(&config, &rand_a, &commit_a, &scalar_b[..], &element_b[..]);
         assert!(matches!(result, FrameResult::Drop));
-    }
-
-    fn p256_order() -> [u8; 32] {
-        FromHex::from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
-            .unwrap()
     }
 
     fn padded_valid_scalar() -> Vec<u8> {

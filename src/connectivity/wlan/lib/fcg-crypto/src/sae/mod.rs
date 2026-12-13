@@ -43,16 +43,6 @@ pub enum PweMethod {
     Direct = 1,
 }
 
-impl PweMethod {
-    pub(crate) fn from_rsnxe(rsnxe: Option<&[u8]>) -> Self {
-        if rsnxe.and_then(|xe| xe.get(2)).is_some_and(|caps| caps & 0x20 != 0) {
-            Self::Direct
-        } else {
-            Self::Loop
-        }
-    }
-}
-
 /// Types of timeout that are used by SAE handshakes. Duration and scheduling of these timeouts
 /// is left to the user of this library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +208,12 @@ pub(crate) struct SaeParameters<'a> {
     // IEEE Std 802.11-2016 12.4.4.2.2: The MacAddrs are needed to generate a password seed.
     pub sta_a_mac: MacAddr,
     pub sta_b_mac: MacAddr,
+}
+
+#[cfg(test)]
+fn p256_order() -> [u8; 32] {
+    hex::FromHex::from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -575,6 +571,28 @@ mod tests {
         assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::AuthFailed));
     }
 
+    fn bad_commit_scalars() -> [[u8; 32]; 5] {
+        let mut order_plus_one = p256_order();
+        order_plus_one[31] += 1;
+        [[0; 32], p256::Scalar::ONE.to_bytes().into(), p256_order(), order_plus_one, [0xff; 32]]
+    }
+
+    #[test]
+    fn bad_first_commit_scalar_rejects_auth() {
+        for bad_scalar in bad_commit_scalars() {
+            let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
+            let valid_element: [u8; 64] =
+                handshake.sta1_init().to_rx().msg().element.try_into().unwrap();
+            let bad_commit =
+                frame::write_commit(19, &bad_scalar, &valid_element, &[], PweMethod::Loop);
+
+            let mut sink = SaeUpdateSink::new();
+            handshake.sta2.handle_frame(&mut sink, &to_rx(&bad_commit));
+            assert_eq!(sink.len(), 1);
+            assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::AuthFailed));
+        }
+    }
+
     #[test]
     fn bad_second_commit_ignored() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
@@ -589,6 +607,28 @@ mod tests {
         let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_commit(&mut sink, &commit2_wrong);
         assert_eq!(sink.len(), 0);
+    }
+
+    #[test]
+    fn bad_second_commit_scalar_ignored_without_state_transition() {
+        for bad_scalar in bad_commit_scalars() {
+            let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
+            let commit1 = handshake.sta1_init();
+            let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.to_rx());
+            let valid_element: [u8; 64] = commit2.to_rx().msg().element.try_into().unwrap();
+
+            let bad_commit =
+                frame::write_commit(19, &bad_scalar, &valid_element, &[], PweMethod::Loop);
+            let mut sink = SaeUpdateSink::new();
+            handshake.sta1.handle_frame(&mut sink, &to_rx(&bad_commit));
+            assert!(sink.is_empty());
+
+            // sta1 must still be in SaeCommitted and complete the handshake when the valid commit arrives.
+            let confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
+            let key1 = handshake.sta1_handle_confirm(confirm2.to_rx());
+            let key2 = handshake.sta2_handle_confirm(confirm1.to_rx());
+            assert_eq!(key1, key2);
+        }
     }
 
     #[test]

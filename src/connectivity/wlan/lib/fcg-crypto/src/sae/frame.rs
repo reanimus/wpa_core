@@ -78,20 +78,15 @@ pub fn parse<'a>(frame: &AuthFrameRx<'a>) -> Result<ParseSuccess<'a>, Error> {
     }
 }
 
-fn read_u16(reader: &mut BufferReader<&[u8]>) -> Result<u16, Error> {
-    let bytes = reader.read_bytes(2).ok_or(Error::Truncated)?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
 fn parse_anti_clogging_token(body: &[u8]) -> Result<AntiCloggingTokenMsg<'_>, Error> {
     let mut reader = BufferReader::new(body);
-    let group_id = read_u16(&mut reader)?;
+    let group_id = reader.read_value::<u16>().map(u16::from_le).ok_or(Error::Truncated)?;
     get_scalar_and_element_len_bytes(group_id)?;
     let len = reader.bytes_remaining();
     if !(1..=MAX_TOKEN_LEN + CONTAINER_HEADER).contains(&len) {
         return Err(Error::InvalidToken);
     }
-    let anti_clogging_token = reader.read_bytes(len).ok_or(Error::Truncated)?;
+    let anti_clogging_token = reader.into_remaining();
     Ok(AntiCloggingTokenMsg { group_id, anti_clogging_token })
 }
 
@@ -110,7 +105,7 @@ pub fn token(bytes: &[u8], method: PweMethod) -> Result<&[u8], Error> {
 
 fn parse_commit(body: &[u8], method: PweMethod) -> Result<CommitMsg<'_>, Error> {
     let mut reader = BufferReader::new(body);
-    let group_id = read_u16(&mut reader)?;
+    let group_id = reader.read_value::<u16>().map(u16::from_le).ok_or(Error::Truncated)?;
     let (scalar_size, element_size) = get_scalar_and_element_len_bytes(group_id)?;
     let extra =
         reader.bytes_remaining().checked_sub(scalar_size + element_size).ok_or(Error::Truncated)?;
@@ -133,7 +128,7 @@ const CONFIRM_BYTES: usize = 32;
 
 fn parse_confirm(body: &[u8]) -> Result<ConfirmMsg<'_>, Error> {
     let mut reader = BufferReader::new(body);
-    let send_confirm = read_u16(&mut reader)?;
+    let send_confirm = reader.read_value::<u16>().map(u16::from_le).ok_or(Error::Truncated)?;
     let confirm = reader.read_bytes(CONFIRM_BYTES).ok_or(Error::Truncated)?;
     match reader.bytes_remaining() {
         0 => Ok(ConfirmMsg { send_confirm, confirm }),

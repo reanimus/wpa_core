@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 use crate::eapol;
+use crate::ie::ApIes;
 use crate::rsna::{Dot11VerifiedKeyFrame, NegotiatedProtection, ProtectionType};
-use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
+use crate::wlan_rsn::{Error, rsn_ensure};
 use zerocopy::SplitByteSlice;
 
 mod supplicant;
@@ -78,7 +79,7 @@ impl<B: SplitByteSlice> GroupKeyHandshakeFrame<B> {
 
 pub struct Config<'a> {
     pub protection: &'a NegotiatedProtection,
-    pub a_protection: &'a ProtectionInfo,
+    pub ap_ies: &'a ApIes,
 }
 
 #[cfg(test)]

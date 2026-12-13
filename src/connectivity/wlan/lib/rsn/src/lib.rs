@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 use crate::eapol;
+use crate::ie::RsnxeOctet1;
+use crate::ie::rsn::rsne::Rsne;
+use crate::ie::wpa::WpaIe;
 use crate::key::exchange::handshake::HandshakeMessageNumber;
 use crate::key::exchange::handshake::fourway;
 use crate::key::pmk::Ssid;
@@ -11,16 +14,16 @@ use crate::{Action, Association, Cipher, Disposition, Failure, KeyType, NonceSou
 use thiserror::Error;
 use zerocopy::SplitByteSlice;
 
-#[cfg(feature = "wpa3")]
 pub mod auth;
 mod integrity;
 pub mod key;
 mod key_data;
 mod keywrap;
 mod prf;
-#[path = "auth/psk.rs"]
-mod psk;
 pub mod rsna;
+
+pub use crate::rsna::esssa::MichaelMicFailureOutcome;
+pub use auth::psk;
 
 pub(crate) struct Supplicant {
     esssa: EssSa,
@@ -28,20 +31,16 @@ pub(crate) struct Supplicant {
     pub ssid: Option<Ssid>,
 }
 
-/// Exact AP elements from the selected BSS, including their ID and length.
-#[derive(Clone)]
-pub struct ProtectionInfo {
-    pub ie: [u8; 257],
-    pub xe: [u8; 18],
+/// Any information (i.e. info elements) used to negotiate protection on an RSN.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProtectionInfo {
+    Rsne { rsne: Rsne, rsnxe: Option<RsnxeOctet1> },
+    LegacyWpa(WpaIe),
 }
 
 impl ProtectionInfo {
-    fn ie(&self) -> &[u8] {
-        &self.ie[..usize::from(self.ie[1]) + 2]
-    }
-
-    fn rsnxe(&self) -> Option<&[u8]> {
-        (self.xe[0] == crate::ie::RSNXE).then(|| &self.xe[..usize::from(self.xe[1]) + 2])
+    pub fn from_rsne(rsne: Rsne) -> Self {
+        Self::Rsne { rsne, rsnxe: None }
     }
 }
 
@@ -112,7 +111,7 @@ impl Supplicant {
     }
 
     pub fn can_report_michael_mic_failure(&self) -> bool {
-        self.esssa.pairwise_submitted && self.config().s_protection.cipher() == Cipher::Tkip
+        self.esssa.pairwise_submitted && self.config().mode.cipher() == Cipher::Tkip
     }
 
     pub fn on_michael_mic_failure(&mut self, kind: KeyType) -> Result<(), Failure> {

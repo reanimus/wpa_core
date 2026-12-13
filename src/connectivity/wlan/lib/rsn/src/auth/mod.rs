@@ -2,200 +2,76 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::key::pmk::Ssid;
-use crate::protection::SecurityContext;
-use crate::rsna::esssa::Ptksa;
-use crate::wlan_fcg_crypto::sae::{self, AuthError, PweMethod, SaeHandshake, Timeout, frame};
-use crate::{Association, ConfigError, Mode, NonceSource, Pmk};
-use arrayvec::ArrayVec;
-use zeroize::Zeroizing;
+pub mod psk;
 
+use crate::key::Pmk;
+#[cfg(feature = "wpa3")]
+use {
+    crate::wlan_fcg_crypto::sae::{self, PweMethod, SaeHandshake, frame},
+    crate::{NonceSource, SaeStatus, SaeTimeout, SaeUpdates},
+    zeroize::Zeroizing,
+};
+
+#[cfg(feature = "wpa3")]
 type MacAddr = [u8; 6];
 
-/// State of the SAE authentication exchange, before association.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SaeStatus {
-    /// Waiting for a valid commit or confirm.
-    Authenticating,
-    /// Peer confirmation verified. The one-use association can be taken.
-    Accepted,
-    /// Discard this attempt. Starting another requires fresh randomness.
-    Rejected(sae::RejectReason),
+#[cfg(feature = "wpa3")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AuthError {
+    #[error("unexpected SAE event for this authentication method")]
+    UnexpectedSaeEvent,
 }
 
-/// Opaque timer token for a single SAE exchange. Retain it until the
-/// corresponding timer fires or a new token replaces it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SaeTimeout {
-    exchange: [u8; 16],
-    id: u64,
-    kind: Timeout,
-}
-
-impl SaeTimeout {
-    /// The caller sets the duration for this type of timer.
-    #[must_use]
-    pub fn kind(self) -> Timeout {
-        self.kind
-    }
-}
-
-/// Result of one SAE input. Transmit the frames in order and update the timer.
-#[must_use]
-pub struct SaeUpdates {
-    frames: ArrayVec<sae::AuthFrameTx, 2>,
-    /// Authentication state after handling the input.
-    pub status: SaeStatus,
-    /// Currently armed timer. Start it only when the token changes. An
-    /// unchanged token retains its original deadline. None cancels it.
-    pub timeout: Option<SaeTimeout>,
-}
-
-impl SaeUpdates {
-    /// Up to two authentication frames in transmission order.
-    #[must_use]
-    pub fn frames(&self) -> &[sae::AuthFrameTx] {
-        &self.frames
-    }
-}
-
-fn sae_association(
-    mode: Mode,
-    station: MacAddr,
-    peer: MacAddr,
-    ssid: &[u8],
-    ap_ie: &[u8],
-    rsnxe: Option<&[u8]>,
-    caching: PmksaCaching,
-) -> Result<Association, ConfigError> {
-    let pmksa_caching_supported = caching == PmksaCaching::Enabled;
-    let cfg = SecurityContext { mode, ie: ap_ie, rsnxe }.prepare(
-        station,
-        peer,
-        pmksa_caching_supported,
-    )?;
-    Ok(Association { ptksa: Ptksa::Uninitialized { cfg }, ssid: Some(Ssid::new(ssid)?) })
-}
-
-/// How the driver signals PMKSA caching in its SAE association request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PmksaCaching {
-    /// Omit the PMKID from the station RSNE. Still check it if present in M1.
-    #[default]
-    Disabled,
-    /// Include the driver's PMKID in the station RSNE and in message 2.
-    Enabled,
-}
-
-/// One WPA3 connection or roam authenticated by a trusted driver or firmware.
-///
-/// The driver performs SAE or selects a valid PMKSA from its own cache.
-/// Keep this object with the corresponding request and drop it on cancellation,
-/// failure, timeout or a change of target.
-///
-/// Only [`Sae`](crate::Sae) handles SAE frames and timers. The type system rejects
-/// mixing the two methods.
-///
-/// ```compile_fail,E0599
-/// fn driver_sae_rejects_sme_sae_calls(request: &mut wpa_core::DriverSae) {
-///     request.initiate_sae();
-/// }
-/// ```
-pub struct DriverSae {
-    pub(crate) association: Association,
-}
-
-impl DriverSae {
-    /// Validate the target's complete RSNE and optional RSNXE before offloading SAE.
-    ///
-    /// Select [`PmksaCaching::Enabled`] only when the association request will
-    /// carry the PMKID returned by this driver.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError`] for invalid addresses, an SSID outside 1–32 bytes,
-    /// malformed elements or an AP incompatible with WPA3 and required PMF.
-    pub fn new(
-        station: MacAddr,
-        peer: MacAddr,
-        ssid: &[u8],
-        ap_ie: &[u8],
-        rsnxe: Option<&[u8]>,
-        caching: PmksaCaching,
-    ) -> Result<Self, ConfigError> {
-        let mode = Mode::Wpa3(PweMethod::from_rsnxe(rsnxe));
-        let association = sae_association(mode, station, peer, ssid, ap_ie, rsnxe, caching)?;
-        Ok(Self { association })
-    }
-
-    /// Selected SAE mode. [`Mode::station_ies`] gives the base elements before
-    /// any PMKID insertion by firmware.
-    #[must_use]
-    pub fn mode(&self) -> Mode {
-        self.association.ptksa.config().s_protection
-    }
-
-    /// Complete this request with the driver's SAE PMK and PMKID.
-    ///
-    /// Accept only the result for this request's station, peer, network and
-    /// credential. The driver owns cache expiry and invalidation. The core
-    /// wipes its PMK copy after accepting M3 or discarding the association.
-    /// Use [`Association::station_ies`] for the final on-air elements.
-    #[must_use]
-    pub fn on_pmk_available(mut self, pmk: &[u8; 32], pmkid: &[u8; 16]) -> Association {
-        self.association.ptksa.initialize(driver_pmk(pmk, pmkid));
-        self.association
-    }
-}
-
-// f33 Method::DriverSae emits one Key::Pmk. Move that single result
-// directly into the PTKSA instead of keeping a second copy in the method.
-pub(super) fn driver_pmk(pmk: &[u8; 32], pmkid: &[u8; 16]) -> Pmk {
-    Pmk::from_sae(Zeroizing::new(*pmk), *pmkid)
-}
-
-/// One group 19 SAE exchange, bound to the station, BSSID, SSID and AP elements.
-///
-/// Start with [`Self::initiate_sae`], or pass the peer's first commit to
-/// [`Self::handle_frame`]. For each update, send the frames and honor the
-/// timer token. Apply an overall authentication deadline in the caller.
-/// Drop this object if transmission fails, the target changes or the attempt
-/// is cancelled. Never automatically fall back to PSK on failure.
+#[cfg(feature = "wpa3")]
 pub struct SaeData {
     peer: MacAddr,
     pmk: Option<sae::Key>,
     handshake: sae::SaeHandshakeImpl,
-    target: Option<Association>,
     pwe_method: PweMethod,
     status: SaeStatus,
     retransmit_timeout_id: u64,
     timeout: Option<SaeTimeout>,
 }
 
-impl SaeData {
-    /// Prepare SAE using the complete AP RSNE and optional RSNXE. Select
-    /// hash-to-element when advertised, otherwise hunting and pecking.
-    /// The password is borrowed only during this call. Supply a CSPRNG
-    /// capable of independent draws for the private value and mask.
-    ///
-    /// # Errors
-    ///
-    /// Rejects incompatible or malformed AP elements, invalid addresses,
-    /// SSIDs outside 1–32 bytes, passwords outside 1–63 bytes, entropy
-    /// failures and failure to produce a password element.
-    pub fn new(
+// Authentication ends at the PMK handoff. Keep the software exchange inline
+// during SAE only. An established association never retains a second PMK.
+#[cfg_attr(feature = "wpa3", expect(clippy::large_enum_variant, reason = "allocation-free SAE"))]
+pub(crate) enum Method {
+    Psk(Option<psk::Psk>),
+    #[cfg(feature = "wpa3")]
+    Sae(SaeData),
+    #[cfg(feature = "wpa3")]
+    /// SAE handled in the driver/firmware, so the PMK will just eventually arrive.
+    DriverSae(Option<sae::Key>),
+}
+
+impl Method {
+    /// Move the one available key into the pairwise exchange.
+    pub fn take_pmk(&mut self) -> Option<Pmk> {
+        match self {
+            Method::Psk(psk) => psk.take().map(Pmk::from_pmk),
+            #[cfg(feature = "wpa3")]
+            Method::Sae(sae_data) => {
+                let key = sae_data.pmk.take()?;
+                sae_data.timeout = None;
+                Some(Pmk::from_sae(key.pmk, key.pmkid))
+            }
+            #[cfg(feature = "wpa3")]
+            Method::DriverSae(key) => key.take().map(|key| Pmk::from_sae(key.pmk, key.pmkid)),
+        }
+    }
+}
+
+#[cfg(feature = "wpa3")]
+impl Method {
+    pub fn new_sae(
         station: MacAddr,
         peer: MacAddr,
         ssid: &[u8],
         password: &[u8],
-        ap_ie: &[u8],
-        rsnxe: Option<&[u8]>,
+        pwe_method: PweMethod,
         source: &mut impl NonceSource,
-    ) -> Result<Self, AuthError> {
-        let pwe_method = PweMethod::from_rsnxe(rsnxe);
-        let mode = Mode::Wpa3(pwe_method);
-        let target =
-            sae_association(mode, station, peer, ssid, ap_ie, rsnxe, PmksaCaching::Disabled)?;
+    ) -> Result<Self, sae::AuthError> {
         let handshake = sae::new_sae_handshake(
             sae::SaeParameters {
                 pwe_method,
@@ -207,39 +83,56 @@ impl SaeData {
             },
             source,
         )?;
-        Ok(Self {
+        Ok(Method::Sae(SaeData {
             peer,
             pmk: None,
             handshake,
-            target: Some(target),
             pwe_method,
             status: SaeStatus::Authenticating,
             retransmit_timeout_id: 0,
             timeout: None,
-        })
+        }))
     }
 
-    /// Use [`Mode::station_ies`] on this mode when requesting association.
-    #[must_use]
-    pub fn mode(&self) -> Mode {
-        Mode::Wpa3(self.pwe_method)
+    /// Currently only used so that an SAE handshake managed in firmware can send
+    /// the PMK upward.
+    pub fn on_pmk_available(&mut self, pmk: &[u8; 32], pmkid: &[u8; 16]) -> Result<(), AuthError> {
+        match self {
+            Method::DriverSae(key) if key.is_none() => {
+                key.replace(sae::Key { pmk: Zeroizing::new(*pmk), pmkid: *pmkid });
+                Ok(())
+            }
+            _ => Err(AuthError::UnexpectedSaeEvent),
+        }
     }
 
-    /// Send the station's first Commit. Further calls have no effect.
-    pub fn initiate_sae(&mut self) -> SaeUpdates {
+    pub fn on_sae_handshake_ind(
+        &mut self,
+        assoc_update_sink: &mut SaeUpdates,
+    ) -> Result<(), AuthError> {
+        match self {
+            Method::Sae(sae_data) => {
+                let mut sae_update_sink = sae::SaeUpdateSink::default();
+                sae_data.handshake.initiate_sae(&mut sae_update_sink);
+                process_sae_updates(sae_data, assoc_update_sink, &mut sae_update_sink);
+                Ok(())
+            }
+            _ => Err(AuthError::UnexpectedSaeEvent),
+        }
+    }
+
+    pub fn on_sae_frame_rx(
+        &mut self,
+        assoc_update_sink: &mut SaeUpdates,
+        peer: MacAddr,
+        frame_rx: sae::AuthFrameRx<'_>,
+    ) -> Result<(), AuthError> {
+        let Method::Sae(sae_data) = self else { return Err(AuthError::UnexpectedSaeEvent) };
         let mut sae_update_sink = sae::SaeUpdateSink::default();
-        self.handshake.initiate_sae(&mut sae_update_sink);
-        process_sae_updates(self, sae_update_sink)
-    }
-
-    /// Handle an algorithm 3 authentication frame addressed to the station.
-    /// Frames from other peers and malformed frames are ignored.
-    pub fn handle_frame(&mut self, peer: MacAddr, frame_rx: sae::AuthFrameRx<'_>) -> SaeUpdates {
-        let mut sae_update_sink = sae::SaeUpdateSink::default();
-        if peer == self.peer {
+        if peer == sae_data.peer {
             match (frame_rx.seq, frame_rx.status_code) {
-                (1, frame::SUCCESS) if self.pwe_method != PweMethod::Loop => (),
-                (1, frame::SAE_HASH_TO_ELEMENT) if self.pwe_method != PweMethod::Direct => (),
+                (1, frame::SUCCESS) if sae_data.pwe_method != PweMethod::Loop => (),
+                (1, frame::SAE_HASH_TO_ELEMENT) if sae_data.pwe_method != PweMethod::Direct => (),
                 (
                     1,
                     frame::SUCCESS
@@ -247,47 +140,60 @@ impl SaeData {
                     | frame::ANTI_CLOGGING_TOKEN_REQUIRED,
                 )
                 | (2, frame::SUCCESS) => {
-                    self.handshake.handle_frame(&mut sae_update_sink, &frame_rx)
+                    sae_data.handshake.handle_frame(&mut sae_update_sink, &frame_rx);
                 }
-                (1 | 2, status) if self.status == SaeStatus::Authenticating => {
-                    self.handshake
+                (1 | 2, status) if sae_data.status == SaeStatus::Authenticating => {
+                    sae_data
+                        .handshake
                         .reject(&mut sae_update_sink, sae::RejectReason::PeerRejected(status));
                 }
                 _ => (),
             }
         }
-        process_sae_updates(self, sae_update_sink)
+        process_sae_updates(sae_data, assoc_update_sink, &mut sae_update_sink);
+        Ok(())
     }
 
-    /// Deliver the current timer when due. Stale or cancelled tokens are ignored.
-    pub fn handle_timeout(&mut self, event: SaeTimeout) -> SaeUpdates {
-        let mut sae_update_sink = sae::SaeUpdateSink::default();
-        if self.timeout == Some(event) {
-            self.timeout = None;
-            self.handshake.handle_timeout(&mut sae_update_sink, event.kind);
+    pub fn on_sae_timeout(
+        &mut self,
+        assoc_update_sink: &mut SaeUpdates,
+        event: SaeTimeout,
+    ) -> Result<(), AuthError> {
+        match self {
+            Method::Sae(sae_data) => {
+                let mut sae_update_sink = sae::SaeUpdateSink::default();
+                if sae_data.timeout == Some(event) {
+                    sae_data.timeout = None;
+                    sae_data.handshake.handle_timeout(&mut sae_update_sink, event.kind);
+                }
+                process_sae_updates(sae_data, assoc_update_sink, &mut sae_update_sink);
+                Ok(())
+            }
+            _ => Err(AuthError::UnexpectedSaeEvent),
         }
-        process_sae_updates(self, sae_update_sink)
-    }
-
-    /// Transfer the verified PMK and PMKID into one association with the
-    /// selected peer. Returns None before success, after expiry or on reuse.
-    /// Cancel the SAE timer when taking the association. Discard the exchange
-    /// once associated. A different BSSID needs a fresh exchange.
-    #[must_use]
-    pub fn take_association(&mut self) -> Option<Association> {
-        let key = self.pmk.take()?;
-        let mut target = self.target.take()?;
-        self.timeout = None;
-        target.ptksa.initialize(Pmk::from_sae(key.pmk, key.pmkid));
-        Some(target)
     }
 }
 
-fn process_sae_updates(sae_data: &mut SaeData, sae_update_sink: sae::SaeUpdateSink) -> SaeUpdates {
-    let mut frames = ArrayVec::new();
-    for sae_update in sae_update_sink {
+// The driver request or roam ID already identifies the pending method.
+// Materialize it only for its one callback, then move the PMK into the
+// PTKSA. No SAE handshake or second key copy stays in an established link.
+#[cfg(feature = "wpa3")]
+pub(crate) fn driver_pmk(pmk: &[u8; 32], pmkid: &[u8; 16]) -> Pmk {
+    let mut auth_method = Method::DriverSae(None);
+    auth_method.on_pmk_available(pmk, pmkid).expect("fresh driver SAE request");
+    auth_method.take_pmk().expect("driver supplied a PMK")
+}
+
+#[cfg(feature = "wpa3")]
+fn process_sae_updates(
+    sae_data: &mut SaeData,
+    assoc_update_sink: &mut SaeUpdates,
+    sae_update_sink: &mut sae::SaeUpdateSink,
+) {
+    // Drain in order without moving the entire inline frame buffer.
+    for sae_update in sae_update_sink.drain(..) {
         match sae_update {
-            sae::SaeUpdate::SendFrame(frame) => frames.push(frame),
+            sae::SaeUpdate::SendFrame(frame) => assoc_update_sink.frames.push(frame),
             sae::SaeUpdate::Success(key) => {
                 sae_data.pmk = Some(key);
                 sae_data.status = SaeStatus::Accepted;
@@ -313,16 +219,108 @@ fn process_sae_updates(sae_data: &mut SaeData, sae_update_sink: sae::SaeUpdateSi
             }
         }
     }
-    SaeUpdates { frames, status: sae_data.status, timeout: sae_data.timeout }
+    assoc_update_sink.status = sae_data.status;
+    assoc_update_sink.timeout = sae_data.timeout;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wpa3"))]
 mod test {
     use super::*;
+    use assert_matches::assert_matches;
+
+    fn assert_rejects_sme_sae_calls(auth: &mut Method) {
+        let mut sink = SaeUpdates::new();
+        assert_matches!(auth.on_sae_handshake_ind(&mut sink), Err(AuthError::UnexpectedSaeEvent));
+        let frame = sae::AuthFrameRx { seq: 1, status_code: frame::SUCCESS, body: &[0; 10] };
+        assert_matches!(
+            auth.on_sae_frame_rx(&mut sink, [0xaa; 6], frame),
+            Err(AuthError::UnexpectedSaeEvent)
+        );
+        let timeout = SaeTimeout { exchange: [0; 16], id: 0, kind: sae::Timeout::Retransmission };
+        assert_matches!(
+            auth.on_sae_timeout(&mut sink, timeout),
+            Err(AuthError::UnexpectedSaeEvent)
+        );
+        assert_matches!(sink.frames(), []);
+        assert!(sink.timeout.is_none());
+    }
+
+    #[test]
+    fn psk_rejects_sae() {
+        let mut auth = Method::Psk(Some(Zeroizing::new([8; 32])));
+        assert_rejects_sme_sae_calls(&mut auth);
+        assert_matches!(
+            auth.on_pmk_available(&[1; 32], &[2; 16]),
+            Err(AuthError::UnexpectedSaeEvent)
+        );
+        let key = auth.take_pmk().unwrap();
+        assert_eq!(*key.pmk, [8; 32]);
+        assert_eq!(key.pmkid, None);
+        assert!(auth.take_pmk().is_none());
+    }
+
+    #[test]
+    fn sae_handles_current_timeouts() {
+        let mut value = 0u8;
+        let mut source = |nonce: &mut [u8; 32]| {
+            value += 1;
+            nonce.fill(value);
+            Ok(())
+        };
+        let mut sae =
+            Method::new_sae([2; 6], [4; 6], b"test", b"password", PweMethod::Loop, &mut source)
+                .unwrap();
+        assert_matches!(
+            sae.on_pmk_available(&[0xcc; 32], &[0xdd; 16]),
+            Err(AuthError::UnexpectedSaeEvent)
+        );
+        assert!(sae.take_pmk().is_none());
+
+        let mut commit = SaeUpdates::new();
+        sae.on_sae_handshake_ind(&mut commit).unwrap();
+        let event_id = commit.timeout.unwrap();
+        let mut retry = SaeUpdates::new();
+        sae.on_sae_timeout(&mut retry, event_id).expect("SAE handshake should accept timeout");
+        assert_eq!(retry.frames().len(), 1);
+        assert_eq!(retry.frames()[0].body(), commit.frames()[0].body());
+        assert_ne!(retry.timeout, Some(event_id));
+
+        // Don't handle the same timeout twice.
+        let mut stale = SaeUpdates::new();
+        sae.on_sae_timeout(&mut stale, event_id).unwrap();
+        assert_matches!(stale.frames(), []);
+        assert_eq!(stale.timeout, retry.timeout);
+
+        // Don't handle a cancelled timeout.
+        let reject = sae::AuthFrameRx { seq: 1, status_code: 1, body: &[] };
+        let mut rejected = SaeUpdates::new();
+        sae.on_sae_frame_rx(&mut rejected, [4; 6], reject).unwrap();
+        assert_matches!(rejected.status, SaeStatus::Rejected(_));
+        assert!(rejected.timeout.is_none());
+        let mut stale = SaeUpdates::new();
+        sae.on_sae_timeout(&mut stale, retry.timeout.unwrap()).unwrap();
+        assert_matches!(stale.frames(), []);
+        assert_eq!(stale.status, rejected.status);
+        assert!(sae.take_pmk().is_none());
+    }
+
+    #[test]
+    fn driver_sae_rejects_sme_sae_calls() {
+        assert_rejects_sme_sae_calls(&mut Method::DriverSae(None));
+    }
+
     #[test]
     fn driver_sae_handles_pmk() {
-        let pmk = driver_pmk(&[0xcc; 32], &[0xdd; 16]);
+        let mut auth = Method::DriverSae(None);
+        auth.on_pmk_available(&[0xcc; 32], &[0xdd; 16])
+            .expect("Driver SAE should handle on_pmk_available");
+        assert_matches!(
+            auth.on_pmk_available(&[0; 32], &[0; 16]),
+            Err(AuthError::UnexpectedSaeEvent)
+        );
+        let pmk = auth.take_pmk().expect("missing driver PMK");
         assert_eq!(*pmk.pmk, [0xcc; 32]);
         assert_eq!(pmk.pmkid, Some([0xdd; 16]));
+        assert!(auth.take_pmk().is_none());
     }
 }

@@ -167,6 +167,38 @@ fn driver_sae_pmk_available_in_connecting() {
 }
 
 #[test]
+fn driver_sae_keeps_the_complete_ap_extension_for_message_three() {
+    // The AP advertises H2E and another octet. Only the H2E bit belongs
+    // in our request and M2, even when a PMKID is inserted before it.
+    let ap_rsnxe = [244, 2, 0x21, 0x80];
+    let request = DriverSae::new(
+        STA,
+        AP,
+        &fixture(H2E, "ssid"),
+        &fixture(H2E, "ie"),
+        Some(&ap_rsnxe),
+        PmksaCaching::Enabled,
+    )
+    .unwrap();
+    let config = request.on_pmk_available(
+        &fixture(H2E, "pmk").try_into().unwrap(),
+        &fixture(H2E, "pmkid").try_into().unwrap(),
+    );
+    assert_eq!(config.station_ies(), fixture(H2E, "cached_station"));
+    let mut d = Driver::with_config(H2E, config);
+    d.accept("m1");
+    d.expect_tx("cached_m2");
+
+    // The signed M3 has the same H2E bit but omits the AP's second octet.
+    assert_eq!(
+        d.receive(&d.fixture("m3")),
+        Err(Error::Recovery(Failure::ProtectionMismatch))
+    );
+    assert!(d.core.pending().is_none());
+    assert!(!d.core.ready());
+}
+
+#[test]
 fn cached_reconnect_reuses_the_pmk_but_derives_a_fresh_ptk() {
     for mode in MODES_SAE {
         let mut d = Driver::with_config(mode, driver_sae(mode, PmksaCaching::Disabled));

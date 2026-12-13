@@ -159,6 +159,7 @@ use wlan_rsn::{key, rsna};
 
 #[path = "connectivity/wlan/lib/common/rust/src/append.rs"]
 mod append;
+mod association;
 #[path = "connectivity/wlan/lib/common/rust/src/buffer_reader.rs"]
 mod buffer_reader;
 #[path = "connectivity/wlan/lib/common/rust/src/buffer_writer.rs"]
@@ -168,11 +169,14 @@ mod driver;
 mod eapol;
 mod ie;
 mod install;
+#[cfg(feature = "wpa3")]
+mod sae;
 
+pub use association::Association;
 pub use driver::{
     AUTH_TIMEOUT_MS, Action, ActionId, AssociationId, CONFIRM_TIMEOUT_MS, Disposition,
-    EntropyError, Error, Failure, MIC_HOLD_MS, MichaelMicFailureOutcome, NonceSource, RETRY_MS,
-    RX_CAPACITY, Status, Submission, Supplicant,
+    EntropyError, Error, Failure, MIC_HOLD_MS, NonceSource, RETRY_MS, RX_CAPACITY, Status,
+    Submission, Supplicant,
 };
 pub use eapol::MAX_EAPOL_LEN;
 pub use ie::{Cipher, ConfigError, Mode};
@@ -180,13 +184,11 @@ pub use install::{GTK_HISTORY_CAPACITY, InstallKey, KeyType};
 pub use key::Pmk;
 #[cfg(feature = "pmf")]
 pub use key::igtk::Igtk;
-pub use protection::Association;
+#[cfg(feature = "wpa3")]
+pub use sae::{DriverSae, PmksaCaching, Sae, SaeStatus, SaeTimeout, SaeUpdates};
 #[cfg(feature = "wpa3")]
 pub use wlan_fcg_crypto::sae::{
     AuthError as SaeError, AuthFrameRx, AuthFrameTx, PweMethod, RejectReason as SaeRejectReason,
     Timeout as SaeTimeoutKind,
 };
-#[cfg(feature = "wpa3")]
-pub use wlan_rsn::auth::{
-    DriverSae, PmksaCaching, SaeData as Sae, SaeStatus, SaeTimeout, SaeUpdates,
-};
+pub use wlan_rsn::MichaelMicFailureOutcome;

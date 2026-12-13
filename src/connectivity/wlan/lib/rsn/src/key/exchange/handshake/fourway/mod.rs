@@ -4,11 +4,12 @@
 
 mod supplicant;
 
-use crate::Mode;
 use crate::eapol;
+use crate::ie::ApIes;
 use crate::ie::rsn::pmkid;
-use crate::rsna::{Dot11VerifiedKeyFrame, NegotiatedProtection};
+use crate::rsna::{Dot11VerifiedKeyFrame, NegotiatedProtection, ProtectionType};
 use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
+use crate::{ConfigError, Mode};
 use zerocopy::SplitByteSlice;
 
 pub use supplicant::Fourway;
@@ -67,13 +68,35 @@ impl<B: SplitByteSlice> core::ops::Deref for FourwayHandshakeFrame<B> {
     }
 }
 
+// Share the four-way configuration checks with scan-time validation.
+pub(crate) fn negotiate(
+    s_protection: &ProtectionInfo,
+    a_protection: &ProtectionInfo,
+) -> Result<NegotiatedProtection, ConfigError> {
+    // Check that the supplicant protection is a subset of the authenticator protection.
+    match (s_protection, a_protection) {
+        (ProtectionInfo::Rsne { rsne: s_rsne, .. }, ProtectionInfo::Rsne { rsne: a_rsne, .. }) => {
+            if !s_rsne.is_valid_subset_of(a_rsne)? {
+                return Err(ConfigError::UnsupportedMode);
+            }
+        }
+        // The station WPA IE is constructed from the selected AP suites.
+        (ProtectionInfo::LegacyWpa(_), ProtectionInfo::LegacyWpa(_)) => (),
+        _ => return Err(ConfigError::UnsupportedMode),
+    }
+    NegotiatedProtection::from_protection(s_protection)
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub s_addr: MacAddr,
-    pub s_protection: Mode,
     pub a_addr: MacAddr,
-    pub a_protection: ProtectionInfo,
+    // The portable mode supplies the static station bytes and driver cipher.
+    pub mode: Mode,
+    // Keep the selected suites and the exact AP bytes after negotiation.
+    // Retaining both 16-entry suite lists for each peer would duplicate them.
     pub protection: NegotiatedProtection,
+    pub ap_ies: ApIes,
     #[cfg(feature = "wpa3")]
     pub pmkid: Option<pmkid::Pmkid>,
     #[cfg(feature = "wpa3")]
@@ -85,25 +108,27 @@ pub struct Config {
 impl Config {
     pub fn new(
         s_addr: MacAddr,
-        s_protection: Mode,
+        s_protection: &ProtectionInfo,
         a_addr: MacAddr,
-        a_protection: ProtectionInfo,
-        protection: NegotiatedProtection,
+        a_protection: &ProtectionInfo,
+        mode: Mode,
+        ap_ies: ApIes,
         #[cfg(feature = "wpa3")] pmksa_caching_supported: bool,
-    ) -> Self {
-        Config {
+    ) -> Result<Self, ConfigError> {
+        let protection = negotiate(s_protection, a_protection)?;
+        Ok(Config {
             s_addr,
-            s_protection,
             a_addr,
-            a_protection,
+            mode,
             protection,
+            ap_ies,
             #[cfg(feature = "wpa3")]
             pmkid: None,
             #[cfg(feature = "wpa3")]
             cached_ies: None,
             #[cfg(feature = "wpa3")]
             pmksa_caching_supported,
-        }
+        })
     }
 
     pub fn station_ies(&self) -> &[u8] {
@@ -111,7 +136,7 @@ impl Config {
         if let Some(ref ies) = self.cached_ies {
             return ies;
         }
-        self.s_protection.station_ies()
+        self.mode.station_ies()
     }
 }
 
@@ -154,7 +179,7 @@ fn validate_message_1<B: SplitByteSlice>(
     // exchange with this AP, even on retries and before queue admission.
     if !frame.key_data.is_empty() {
         rsn_ensure!(
-            !cfg.s_protection.legacy()
+            cfg.protection.protection_type == ProtectionType::Rsne
                 && frame.key_frame_fields.descriptor_type == eapol::KeyDescriptor::IEEE802DOT11,
             Error::InvalidKeyDataContent
         );

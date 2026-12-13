@@ -5,7 +5,7 @@
 // Portable, single-owner adapter for the f33 RSNA state machines.
 use crate::eapol::{KeyFrameRx, MAX_EAPOL_LEN, MIC_LEN};
 use crate::wlan_rsn;
-use crate::{Association, InstallKey, KeyType};
+use crate::{Association, InstallKey, KeyType, MichaelMicFailureOutcome};
 use alloc::collections::VecDeque;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
@@ -89,15 +89,6 @@ pub enum Disposition {
     Queued,
     /// The frame produced new work for [`Supplicant::pending`].
     Accepted,
-}
-
-/// Backported from Fuchsia 500aa049525. A report still needs TX confirmation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MichaelMicFailureOutcome {
-    /// A signed report was queued for transmission.
-    Reported,
-    /// No applicable TKIP key was installed or a report was already pending.
-    Ignored,
 }
 
 /// Protocol state. Use [`Supplicant::ready`] to gate ordinary traffic.

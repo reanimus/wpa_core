@@ -5,11 +5,12 @@
 pub mod kde;
 
 use crate::KeyType;
+use crate::ie::ApIes;
 use crate::ie::{RSNXE, rsn::rsne};
 use crate::key::{exchange::Key, gtk::Gtk};
 use crate::rsna::{NegotiatedProtection, ProtectionType};
 use crate::rsna::{SecAssocUpdate, UpdateSink};
-use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
+use crate::wlan_rsn::{Error, rsn_ensure};
 #[cfg(feature = "pmf")]
 use crate::{Igtk, rsna::IgtkSupport};
 use nom::bytes::complete::take;
@@ -99,7 +100,7 @@ impl GroupKeys {
 pub fn extract_key_data(
     key_data: &[u8],
     negotiated_protection: &NegotiatedProtection,
-    a_protection: &ProtectionInfo,
+    ap_ies: &ApIes,
     kind: KeyType,
     key_rsc: u64,
 ) -> Result<Option<GroupKeys>, Error> {
@@ -152,7 +153,7 @@ pub fn extract_key_data(
     // M3 must carry the AP's full protection. Group rekeys may omit it.
     if kind == KeyType::Pairwise || protection.is_some() || rsnxe.is_some() {
         rsn_ensure!(
-            protection == Some(a_protection.ie()) && rsnxe == a_protection.rsnxe(),
+            protection == Some(ap_ies.ie()) && rsnxe == ap_ies.rsnxe(),
             Error::InvalidKeyDataProtection
         );
     }
@@ -320,7 +321,7 @@ mod tests {
         // element to a partial OUI, selector, GTK header or key instead.
         let mut kde = [0xa5; 24];
         kde[..8].copy_from_slice(&[kde::TYPE, 22, 0, 15, 172, 1, 1, 0]);
-        let gtk = extract_key_data(&kde, &cfg.protection, &cfg.a_protection, KeyType::Group, 0)
+        let gtk = extract_key_data(&kde, &cfg.protection, &cfg.ap_ies, KeyType::Group, 0)
             .unwrap()
             .unwrap();
         use crate::key::Tk;
@@ -328,7 +329,7 @@ mod tests {
         for declared in 0..22 {
             kde[1] = declared;
             assert!(matches!(
-                extract_key_data(&kde, &cfg.protection, &cfg.a_protection, KeyType::Group, 0),
+                extract_key_data(&kde, &cfg.protection, &cfg.ap_ies, KeyType::Group, 0),
                 Err(Error::InvalidKeyDataContent)
             ));
         }

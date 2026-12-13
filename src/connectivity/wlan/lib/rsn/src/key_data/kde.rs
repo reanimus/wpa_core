@@ -78,6 +78,15 @@ pub struct Igtk<'a> {
     pub igtk: &'a [u8],
 }
 
+#[cfg(feature = "pmf")]
+impl<'a> Igtk<'a> {
+    fn new(id: u16, ipn: &[u8], igtk: &'a [u8]) -> Self {
+        let mut ipn_buf = [0u8; IGTK_IPN_LEN];
+        ipn_buf.copy_from_slice(ipn);
+        Self { id, ipn: ipn_buf, igtk }
+    }
+}
+
 pub fn parse(i0: &[u8]) -> IResult<&[u8], Element<'_>> {
     // Check whether parsing is finished.
     if i0.len() <= 1 {
@@ -147,12 +156,8 @@ fn parse_gtk(input: &[u8]) -> IResult<&[u8], Gtk<'_>> {
 
 #[cfg(feature = "pmf")]
 fn parse_igtk(input: &[u8]) -> IResult<&[u8], Igtk<'_>> {
-    complete(map((le_u16, take(IGTK_IPN_LEN), rest), |(id, ipn, igtk): (u16, &[u8], &[u8])| Igtk {
-        id,
-        ipn: ipn.try_into().expect("fixed IPN size"),
-        igtk,
-    }))
-    .parse(input)
+    complete(map((le_u16, take(IGTK_IPN_LEN), rest), |(id, ipn, igtk)| Igtk::new(id, ipn, igtk)))
+        .parse(input)
 }
 
 #[cfg(test)]

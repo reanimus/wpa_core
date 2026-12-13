@@ -98,7 +98,7 @@ fn handle_message_3<B: SplitByteSlice>(
                     let keys = key_data::extract_key_data(
                         data,
                         negotiated_protection,
-                        &cfg.a_protection,
+                        &cfg.ap_ies,
                         KeyType::Pairwise,
                         frame.key_frame_fields.key_rsc.get(),
                     )?;
@@ -114,7 +114,7 @@ fn handle_message_3<B: SplitByteSlice>(
                     key_data::extract_key_data(
                         &keyframe.key_data,
                         negotiated_protection,
-                        &cfg.a_protection,
+                        &cfg.ap_ies,
                         KeyType::Pairwise,
                         0,
                     )?;
@@ -227,7 +227,7 @@ impl Fourway {
                 self.state = State::AwaitingMsg3 { ptk, snonce, anonce };
             }
             (State::AwaitingMsg3 { ptk, .. }, fourway::MessageNumber::Message3) => {
-                let rsc = if cfg.s_protection.legacy() {
+                let rsc = if cfg.protection.protection_type == ProtectionType::LegacyWpa1 {
                     frame.unsafe_get_raw().key_frame_fields.key_rsc.get().to_be_bytes()
                 } else {
                     [0; 8]
@@ -236,7 +236,7 @@ impl Fourway {
                 // expected ANonce on a rejected M3, including a bad MIC.
                 let (msg4, keys) = handle_message_3(cfg, ptk.kck(), ptk.kek(), frame)?;
                 let pairwise =
-                    InstallKey::new(KeyType::Pairwise, cfg.s_protection.cipher(), 0, rsc, ptk.tk());
+                    InstallKey::new(KeyType::Pairwise, cfg.mode.cipher(), 0, rsc, ptk.tk());
                 update_sink
                     .push(SecAssocUpdate::TxEapolKeyFrame { frame: msg4, expect_response: false });
                 update_sink.push(SecAssocUpdate::Key(Key::Ptk(pairwise)));

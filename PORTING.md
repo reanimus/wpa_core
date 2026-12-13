@@ -9,13 +9,16 @@ The portable crate wires the subtrees together with `#[path]` in `src/lib.rs`,
 
 | Fuchsia module | Public entry points and local changes |
 | --- | --- |
-| `common/rust/src/ie/{rsn,wpa}/`, `sme/src/client/protection.rs` | `Mode::validate_ap` checks the selected mode and up to 16 entries per suite list. `Mode::station_ies` supplies the base elements. `Association::station_ies` includes any driver PMKID. `Association::new` accepts PSK modes only. |
+| `common/rust/src/ie/{rsn,wpa}/`, `sme/src/client/protection.rs` | `SecurityContext::authenticator_supplicant_protection` produces the AP and station `ProtectionInfo` values. Each suite list holds up to 16 entries. |
+| `rsn/src/lib.rs`, `rsn/src/rsna/mod.rs`, `rsn/src/key/exchange/handshake/fourway/mod.rs` | `Mode::validate_ap` and the [association adapter](src/association.rs) share the RSNE subset and suite checks. The four-way configuration retains `NegotiatedProtection` and the exact [AP elements](src/ie.rs) for comparison in message 3. |
+| `common/rust/src/ie/{fields,parse}.rs` | `parse_rsnxe` reads the extension body. [src/ie.rs](src/ie.rs) validates both lengths and uses the H2E bit to select the SAE method. `Mode::station_ies` includes the station RSNXE only for H2E. |
 | `rsn/src/auth/psk.rs`, `rsn/src/key/pmk.rs` | `Pmk::new`, `derive`, `derive_while` and `for_ssid` import, derive and bind a 32-byte PSK. Passphrases use printable ASCII. |
 | `fcg-crypto/src/{ecc,fcg,hmac_utils}.rs` | Group 19 uses RustCrypto P-256 and SHA-256. The SHA-256 KDF also serves PSK-SHA256. |
-| `fcg-crypto/src/sae/`, `rsn/src/auth/mod.rs` | `Sae` adapts the f33 Commit, Confirm, anti-clogging and timer state machine. `SaeUpdates` carries bounded frames and expiring timer tokens. `take_association` transfers the PMK and PMKID once. |
-| `rsn/src/auth/mod.rs`, `rsn/src/rsna/esssa.rs`, `common/rust/src/ie/rsn/{pmkid,rsne}.rs` | `DriverSae::on_pmk_available` adapts `Method::DriverSae`. `Ptksa::initialize` applies `fourway::Config::pmksa_caching_supported` and `Rsne::write_into` writes the station PMKID list. The driver owns the cache. |
+| `rsn/src/auth/mod.rs` | `auth::Method` dispatches PSK, software SAE and driver SAE. `take_pmk` moves the key directly to `Ptksa::initialize`. The driver queue never holds a PMK. |
+| `fcg-crypto/src/sae/`, `rsn/src/auth/mod.rs` | The [SAE adapter](src/sae.rs) maps `Sae` events to `on_sae_handshake_ind`, `on_sae_frame_rx` and `on_sae_timeout`. `SaeUpdates` holds at most two outgoing frames and one timer token. |
+| `rsn/src/rsna/esssa.rs`, `common/rust/src/ie/rsn/{pmkid,rsne}.rs` | With driver caching enabled, `Ptksa::initialize` uses `NegotiatedProtection::to_full_protection` to put the PMKID in the station RSNE before appending any RSNXE. `Association::station_ies` returns the complete elements. |
 | `eapol/src/lib.rs`, `common/rust/src/{append,buffer_reader,buffer_writer,organization}.rs` | `Supplicant::receive` parses up to `MAX_EAPOL_LEN` bytes. RX borrows the declared body. Replies use fixed buffers. |
-| `rsn/src/rsna/mod.rs`, `rsn/src/key/exchange/handshake/` | The client validates only AP messages. `NonceSource` supplies the SNonce. Four-way and group handshakes share the verified-frame types. |
+| `rsn/src/rsna/mod.rs`, `rsn/src/key/exchange/handshake/` | The client validates only AP messages. `NonceSource` supplies the SNonce. Four-way and group handshakes share the verified-frame types. `create_michael_mic_failure_report` signs TKIP reports. The driver adapter enforces the hold time. |
 | `rsn/src/{prf.rs,integrity/,keywrap/,key_data/,key/}` | RustCrypto replaces native crypto. MIC verification precedes unwrap and exact comparison of the AP elements. `src/install.rs` exposes `InstallKey` with TKIP MIC keys in station order. `key/igtk.rs` supplies `Igtk` for BIP-CMAC-128. |
 | `rsn/src/lib.rs`, `rsn/src/rsna/esssa.rs` | `Supplicant::start`, `receive`, `pending`, `confirm`, `tick` and `cancel` in `src/driver.rs` adapt one ESS-SA to a monotonic clock and a single outstanding driver operation. `status` reports protocol progress and `ready` gates traffic. |
 | `sme/src/client/state/mod.rs` | `begin_roam` and `confirm_roam` keep the SME's negotiated-protection and BSSID checks. `begin_driver_sae_roam` accepts a pending target and `on_pmk_available` binds the event to its new ID. |
@@ -39,11 +42,21 @@ The portable crate wires the subtrees together with `#[path]` in `src/lib.rs`,
    read-only. Matching paths help locate changes, but Fuchsia patches
    often touch omitted tests, platform code or behavior already backported.
 
-   To preview a three-way merge for that file, compare the port, f33 and
+   For a partial port, use the original function names to narrow the
+   review. For example, these are the SME functions behind `begin_roam`
+   and `confirm_roam`. Drop `--no-patch` to see the changes.
+
+   ~~~sh
+   state=src/connectivity/wlan/lib/sme/src/client/state/mod.rs
+   git -C "$CHECKOUT" log --oneline --no-patch -L ":roam_internal:$state" \
+       -L ":roam_handle_result:$state" "$OLD..$NEW"
+   ~~~
+
+   To preview a three-way merge for `$file`, compare the port, f33 and
    the candidate in that order. The following optional preview skips only
    standalone `result_large_err` allowances already removed in the port.
-   Inspect the unfiltered diff above first. A clean text merge still
-   requires review of the protocol behavior and tests.
+   Inspect the unfiltered diff above first. Even a clean merge can pull in
+   platform dependencies through upstream tests.
 
    ~~~sh
    (
@@ -59,7 +72,9 @@ The portable crate wires the subtrees together with `#[path]` in `src/lib.rs`,
    ~~~
 
    The preview writes the proposed source to stdout and returns a nonzero
-   status for conflicts. It leaves both worktrees unchanged.
+   status for conflicts. It leaves both worktrees unchanged. Use
+   `--zdiff3` in place of `--diff3` to trim matching lines from the
+   edges of conflict blocks.
 
 2. Check [the backports](UPSTREAM.md#backports)
    for overlap. Apply the relevant changes and their tests in place.
@@ -95,12 +110,12 @@ covers handoffs. `pmf.rs` tests management key delivery, rotation and
 history. `wpa3.rs` covers both SAE methods through EAPOL and roaming.
 `tests/resources.rs` checks the allocation contract.
 
-The f33 tests `driver_sae_handles_pmk`, `supplicant_driver_sae_on_pmk_available`
-and `test_write_until_pmkids` live beside their respective modules. The
-driver tests in `wpa3.rs` adapt the SME's connecting and roaming events
-to the public API and compare complete signed frames with independent
-fixtures. The `driver_sae_rejects_sme_sae_calls` example checks at compile
-time that software SAE cannot be started on a `DriverSae` request.
+The f33 RSNE subset and authentication tests live beside their respective
+modules. `sae_handles_current_timeouts` uses the real state machine with a
+deterministic test nonce source. The driver tests in `wpa3.rs` adapt the
+SME's connecting and roaming events to the public API and compare complete
+signed frames with independent fixtures. A compile-fail example also checks
+that software SAE cannot be started on a `DriverSae` request.
 
 Run `cargo test --workspace --locked --all-features` in debug and release,
 then follow the [verification commands](README.md#build-and-verify).

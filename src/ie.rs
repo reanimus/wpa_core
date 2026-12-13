@@ -6,11 +6,17 @@ use crate::organization::Oui;
 use crate::protection::SecurityContext;
 use thiserror::Error;
 
+#[path = "connectivity/wlan/lib/common/rust/src/ie/fields.rs"]
+mod fields;
+#[path = "connectivity/wlan/lib/common/rust/src/ie/parse.rs"]
+mod parse;
 #[path = "connectivity/wlan/lib/common/rust/src/ie/rsn/mod.rs"]
 pub mod rsn;
 #[path = "connectivity/wlan/lib/common/rust/src/ie/wpa/mod.rs"]
 pub mod wpa;
 
+pub(crate) use fields::RsnxeOctet1;
+use parse::parse_rsnxe;
 use rsn::{
     akm::{self, PSK},
     cipher,
@@ -20,12 +26,52 @@ pub const VENDOR: u8 = 221;
 pub const RSNXE: u8 = 244;
 pub const WPA_TYPE: [u8; 4] = [0, 0x50, 0xf2, wpa::VENDOR_SPECIFIC_TYPE];
 
+#[cfg(feature = "wpa3")]
+const H2E_RSNXE: RsnxeOctet1 = RsnxeOctet1(0).with_sae_hash_to_element(true);
+
+#[cfg(feature = "wpa3")]
+impl RsnxeOctet1 {
+    // The station advertises exactly one capabilities octet.
+    pub(crate) const fn station_ie(self) -> [u8; 3] {
+        [RSNXE, 1, self.0]
+    }
+}
+
 // WPA1 needs 24 bytes. The largest SAE request carries a 22-byte RSNE,
 // a two-byte count and one PMKID inside it, then the three-byte H2E RSNXE.
 pub(crate) const MAX_STATION_IES_LEN: usize =
     if cfg!(feature = "wpa3") { 22 + 2 + 16 + 3 } else { 24 };
 #[cfg(feature = "wpa3")]
 pub(crate) type StationIes = arrayvec::ArrayVec<u8, MAX_STATION_IES_LEN>;
+
+// An AP RSNE has up to 20 bytes outside its two selector lists, including
+// capabilities, a zero PMKID count and the group management cipher. WPA1
+// needs at most 18. Each selector is four bytes.
+const MAX_AP_IE_LEN: usize = 20 + 2 * 4 * rsn::suite_selector::MAX_SUITES;
+
+/// Exact AP elements from the selected BSS, including their ID and length.
+#[derive(Clone)]
+pub(crate) struct ApIes {
+    ie: arrayvec::ArrayVec<u8, MAX_AP_IE_LEN>,
+    xe: arrayvec::ArrayVec<u8, 18>,
+}
+
+impl ApIes {
+    pub fn new(ie: &[u8], rsnxe: Option<&[u8]>) -> Result<Self, ConfigError> {
+        Ok(Self {
+            ie: ie.try_into().map_err(|_| ConfigError::MalformedIe)?,
+            xe: rsnxe.unwrap_or_default().try_into().map_err(|_| ConfigError::InvalidRsnxe)?,
+        })
+    }
+
+    pub fn ie(&self) -> &[u8] {
+        &self.ie
+    }
+
+    pub fn rsnxe(&self) -> Option<&[u8]> {
+        (!self.xe.is_empty()).then_some(&self.xe)
+    }
+}
 
 /// The selected pairwise and group data cipher. Both must be the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +95,17 @@ impl Cipher {
             Self::Ccmp128 => cipher::CCMP_128,
             Self::Tkip => cipher::TKIP,
         }
+    }
+}
+
+#[cfg(feature = "wpa3")]
+impl crate::PweMethod {
+    pub(crate) fn from_rsnxe(rsnxe: Option<&[u8]>) -> Self {
+        let direct_hash_supported_by_peer = rsnxe
+            .and_then(|xe| xe.get(2..))
+            .and_then(|body| parse_rsnxe(body).rsnxe_octet_1)
+            .is_some_and(|octet| octet.sae_hash_to_element());
+        if direct_hash_supported_by_peer { Self::Direct } else { Self::Loop }
     }
 }
 
@@ -155,23 +212,48 @@ impl Mode {
         }
     }
 
+    // H2E is the only station capability we advertise in an RSNXE.
+    pub(crate) const fn supplicant_rsnxe(self) -> Option<RsnxeOctet1> {
+        #[cfg(feature = "wpa3")]
+        if let Self::Wpa3(crate::PweMethod::Direct) = self {
+            return Some(H2E_RSNXE);
+        }
+        None
+    }
+
     /// Base station security elements, including the H2E RSNXE when required.
     /// For driver SAE these are the bytes before any firmware PMKID insertion.
     /// [`crate::Association::station_ies`] includes the PMKID when enabled.
     #[must_use]
     pub fn station_ies(self) -> &'static [u8] {
         #[cfg(feature = "wpa3")]
-        if self == Self::Wpa3(crate::PweMethod::Direct) {
+        if self.supplicant_rsnxe().is_some() {
             const H2E: [u8; 25] = {
+                let mode = Mode::Wpa3(crate::PweMethod::Direct);
                 let mut ies = [0; 25];
                 let (rsne, rsnxe) = ies.split_at_mut(22);
-                rsne.copy_from_slice(&Mode::Wpa3(crate::PweMethod::Direct).rsne());
-                rsnxe.copy_from_slice(&[RSNXE, 1, 0x20]);
+                rsne.copy_from_slice(&mode.rsne());
+                rsnxe.copy_from_slice(&H2E_RSNXE.station_ie());
                 ies
             };
             return &H2E;
         }
         self.station_ie()
+    }
+
+    pub(crate) fn validate_rsnxe(self, rsnxe: Option<&[u8]>) -> Result<(), ConfigError> {
+        if let Some(xe) = rsnxe {
+            let [RSNXE, len, body @ ..] = xe else { return Err(ConfigError::InvalidRsnxe) };
+            if self.legacy() || !(1..=16).contains(&body.len()) || usize::from(*len) != body.len() {
+                return Err(ConfigError::InvalidRsnxe);
+            }
+            let rsnxe = parse_rsnxe(body);
+            let octet = rsnxe.rsnxe_octet_1.ok_or(ConfigError::InvalidRsnxe)?;
+            if usize::from(octet.field_length()) != rsnxe.remaining.len() {
+                return Err(ConfigError::InvalidRsnxe);
+            }
+        }
+        Ok(())
     }
 
     /// Check a complete, length-prefixed AP security IE and optional RSNXE.

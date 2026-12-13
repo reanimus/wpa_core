@@ -19,7 +19,8 @@ pub trait Factory {
 
 // Both RSNE and WPA IEs use the same length-prefixed list of selectors.
 // Bound the count before parsing entries. nom's length_count allocates a Vec.
-pub type SuiteList<T> = ArrayVec<T, 16>;
+pub const MAX_SUITES: usize = 16;
+pub type SuiteList<T> = ArrayVec<T, MAX_SUITES>;
 
 pub fn read_suite_selector<T>(input: &[u8]) -> IResult<&[u8], T>
 where

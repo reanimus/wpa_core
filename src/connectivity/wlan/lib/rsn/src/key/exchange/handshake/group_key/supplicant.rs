@@ -90,7 +90,7 @@ impl Supplicant<'_> {
             ProtectionType::Rsne => key_data::extract_key_data(
                 key_data,
                 self.cfg.protection,
-                self.cfg.a_protection,
+                self.cfg.ap_ies,
                 KeyType::Group,
                 key_rsc,
             )?

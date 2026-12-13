@@ -72,6 +72,59 @@ fn rejects_mandatory_pmf_and_invalid_extensions() {
 }
 
 #[test]
+fn rsnxe_field_length_counts_only_the_following_octets() {
+    let ie = CCMP.station_ie();
+    let mut xe = [0; 19];
+    xe[0] = 244;
+    for len in 1u8..=16 {
+        let element = &mut xe[..2 + usize::from(len)];
+        element[1] = len;
+        element[2] = 0x20 | (len - 1); // H2E and the four-bit field length.
+        assert_eq!(CCMP.validate_ap(ie, Some(element)), Ok(()));
+        element[2] ^= 1;
+        assert_eq!(
+            CCMP.validate_ap(ie, Some(element)),
+            Err(ConfigError::InvalidRsnxe)
+        );
+    }
+    xe[1] = 17;
+    assert_eq!(
+        CCMP.validate_ap(ie, Some(&xe)),
+        Err(ConfigError::InvalidRsnxe)
+    );
+}
+
+#[test]
+fn largest_ap_suite_lists_fit_an_association() {
+    for mode in common::psk_modes() {
+        let legacy = matches!(mode, Mode::Wpa1(_));
+        let base = mode.station_ie();
+        let offset = if legacy { 4 } else { 0 };
+        let mut ie = base[..8 + offset].to_vec();
+        for start in [10 + offset, 16 + offset] {
+            ie.extend_from_slice(&16u16.to_le_bytes());
+            for n in 0..15 {
+                ie.extend_from_slice(&[0xff, 0xff, 0xff, n]);
+            }
+            ie.extend_from_slice(&base[start..start + 4]);
+        }
+        let mut xe = [0xff; 18];
+        xe[..3].copy_from_slice(&[244, 16, 15]);
+        let rsnxe = if legacy {
+            ie.extend_from_slice(&[0x0c, 0]);
+            None
+        } else {
+            ie.extend_from_slice(&[0x80, 0, 0, 0, 0, 15, 172, 6]);
+            Some(&xe[..])
+        };
+        ie[1] = u8::try_from(ie.len() - 2).unwrap();
+        assert_eq!(mode.validate_ap(&ie, rsnxe), Ok(()));
+        let association = Association::new(mode, STA, AP, raw_pmk(), &ie, rsnxe).unwrap();
+        assert_eq!(association.station_ies(), base);
+    }
+}
+
+#[test]
 fn optional_group_management_cipher_requires_pmf_capability() {
     let mut ie = CCMP.station_ie().to_vec();
     ie[20] = 0x80; // Management frame protection capable but not required.

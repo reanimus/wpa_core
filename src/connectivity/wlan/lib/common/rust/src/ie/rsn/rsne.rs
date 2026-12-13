@@ -7,13 +7,13 @@ use super::cipher;
 #[cfg(feature = "wpa3")]
 use super::pmkid;
 use super::suite_selector::{SuiteList, read_suite_list, read_suite_selector};
-use crate::Mode;
 #[cfg(feature = "wpa3")]
 use crate::append::{Append, BufferTooSmall};
 #[cfg(feature = "wpa3")]
 use crate::buffer_writer::BufferWriter;
 #[cfg(feature = "wpa3")]
 use crate::ie::{MAX_STATION_IES_LEN, StationIes};
+use crate::{ConfigError, Mode};
 #[cfg(feature = "wpa3")]
 use arrayvec::ArrayVec;
 use nom::branch::alt;
@@ -81,6 +81,80 @@ impl RsnCapabilities {
     }
 }
 
+impl Rsne {
+    pub fn for_station(mode: Mode) -> Self {
+        Rsne {
+            version: VERSION,
+            group_data_cipher_suite: mode.selected_cipher(),
+            pairwise_cipher_suites: [mode.selected_cipher()].into_iter().collect(),
+            akm_suites: [mode.selected_akm()].into_iter().collect(),
+            rsn_capabilities: Some(mode.rsn_capabilities()),
+            #[cfg(feature = "wpa3")]
+            pmkids: ArrayVec::new(),
+            group_mgmt_cipher_suite: None,
+        }
+    }
+
+    // The selected group cipher and AKM were checked while parsing the AP's RSNE.
+    pub fn derive_s_rsne(&self, mode: Mode) -> Result<Self, ConfigError> {
+        #[cfg(feature = "wpa3")]
+        if let Mode::Wpa3(_) = mode {
+            // Only a transition network may omit MFPR on the AP side.
+            let wpa2_compatibility_mode = self.akm_suites.contains(&akm::AKM_PSK);
+            if !self
+                .rsn_capabilities
+                .is_some_and(|caps| caps.is_wpa3_compatible(wpa2_compatibility_mode))
+            {
+                return Err(ConfigError::UnsupportedMode);
+            }
+        }
+        Ok(Self::for_station(mode))
+    }
+
+    /// Validates this RSNE contains only one of each cipher type and only one AKM with
+    /// a defined number of MIC bytes.
+    pub fn ensure_valid_s_rsne(&self) -> Result<(), ConfigError> {
+        if self.pairwise_cipher_suites.len() != 1
+            || self.akm_suites.len() != 1
+            || self.akm_suites[0].mic_bytes().is_none()
+        {
+            return Err(ConfigError::UnsupportedMode);
+        }
+        Ok(())
+    }
+
+    /// Verify that Supplicant RSNE is a subset of Authenticator RSNE
+    pub fn is_valid_subset_of(&self, a_rsne: &Rsne) -> Result<bool, ConfigError> {
+        let s_rsne = self;
+        s_rsne.ensure_valid_s_rsne()?;
+
+        let s_caps = s_rsne.rsn_capabilities.as_ref().unwrap_or(&RsnCapabilities(0));
+        let s_mgmt_req = s_caps.mgmt_frame_protection_req();
+        let s_mgmt_cap = s_caps.mgmt_frame_protection_cap();
+        let a_caps = a_rsne.rsn_capabilities.as_ref().unwrap_or(&RsnCapabilities(0));
+        let a_mgmt_req = a_caps.mgmt_frame_protection_req();
+        let a_mgmt_cap = a_caps.mgmt_frame_protection_cap();
+
+        // IEEE Std 802.11-2016, 12.6.3, Table 12-2
+        match (a_mgmt_cap, a_mgmt_req, s_mgmt_cap, s_mgmt_req) {
+            (true, _, false, true) | (false, true, true, _) => {
+                return Err(ConfigError::UnsupportedMode);
+            }
+            (true, true, false, false) | (false, false, true, true) => return Ok(false),
+            // the remaining cases fall into either of these buckets:
+            // 1 - spec mentions that "The AP may associate with the STA"
+            // 2 - it's not covered in the spec, which means presumably we can ignore it. For example,
+            //     if AP/client is not management frame protection capable, then it probably doesn't
+            //     matter whether the opposite party advertises an invalid setting
+            _ => (),
+        }
+
+        Ok(a_rsne.group_data_cipher_suite == s_rsne.group_data_cipher_suite
+            && a_rsne.pairwise_cipher_suites.contains(&s_rsne.pairwise_cipher_suites[0])
+            && a_rsne.akm_suites.contains(&s_rsne.akm_suites[0]))
+    }
+}
+
 // The station SAE profile always writes through capabilities. The last
 // field for a cached association is the single PMKID. BIP-CMAC-128 is implicit.
 #[cfg(feature = "wpa3")]
@@ -105,7 +179,7 @@ impl Rsne {
         length
     }
 
-    pub fn into_bytes(self, mode: Mode) -> StationIes {
+    pub fn into_bytes(self) -> StationIes {
         // The negotiated station suites each have one entry. The buffer also
         // reserves space for the H2E RSNXE outside the length-prefixed RSNE.
         let mut buf = StationIes::from([0; MAX_STATION_IES_LEN]);
@@ -113,7 +187,6 @@ impl Rsne {
         self.write_into(&mut writer).expect("error writing RSNE into buffer");
         let len = writer.written();
         buf.truncate(len);
-        buf.extend(mode.station_ies()[mode.station_ie().len()..].iter().copied());
         buf
     }
 
@@ -164,37 +237,6 @@ impl Rsne {
         }
 
         Ok(())
-    }
-}
-
-impl Rsne {
-    // The selected group cipher and AKM were checked while parsing the AP's RSNE.
-    pub fn derive_s_rsne(&self, mode: Mode) -> Result<Self, crate::ConfigError> {
-        #[cfg(feature = "wpa3")]
-        if let Mode::Wpa3(_) = mode {
-            // Only a transition network may omit MFPR on the AP side.
-            let wpa2_compatibility_mode = self.akm_suites.contains(&akm::AKM_PSK);
-            if !self
-                .rsn_capabilities
-                .is_some_and(|caps| caps.is_wpa3_compatible(wpa2_compatibility_mode))
-            {
-                return Err(crate::ConfigError::UnsupportedMode);
-            }
-        }
-        Ok(Self::for_station(mode))
-    }
-
-    pub fn for_station(mode: Mode) -> Self {
-        Rsne {
-            version: VERSION,
-            group_data_cipher_suite: mode.selected_cipher(),
-            pairwise_cipher_suites: [mode.selected_cipher()].into_iter().collect(),
-            akm_suites: [mode.selected_akm()].into_iter().collect(),
-            rsn_capabilities: Some(mode.rsn_capabilities()),
-            #[cfg(feature = "wpa3")]
-            pmkids: ArrayVec::new(),
-            group_mgmt_cipher_suite: None,
-        }
     }
 }
 
@@ -261,20 +303,13 @@ mod tests {
     use super::*;
     use crate::organization::Oui;
 
-    #[cfg(feature = "wpa3")]
-    #[test]
-    fn test_invalid_wpa3_caps() {
-        assert!(!RsnCapabilities(0).is_wpa3_compatible(false));
-        let wpa3_caps = RsnCapabilities(0xc0);
-        assert!(wpa3_caps.is_wpa3_compatible(false));
-        let wpa2_wpa3_caps = RsnCapabilities(0x80);
-        assert!(wpa2_wpa3_caps.is_wpa3_compatible(true));
-        assert!(!wpa2_wpa3_caps.is_wpa3_compatible(false));
-        for bit in [1, 8, 9, 11, 12, 13] {
-            let caps = RsnCapabilities(wpa3_caps.0 | (1 << bit));
-            assert!(!caps.is_wpa3_compatible(false));
-            let caps = RsnCapabilities(wpa2_wpa3_caps.0 | (1 << bit));
-            assert!(!caps.is_wpa3_compatible(true));
+    impl Rsne {
+        fn wpa2_rsne() -> Self {
+            Self { rsn_capabilities: None, ..Self::for_station(Mode::Wpa2(crate::Cipher::Ccmp128)) }
+        }
+
+        fn wpa2_rsne_with_caps(rsn_capabilities: RsnCapabilities) -> Self {
+            Self { rsn_capabilities: Some(rsn_capabilities), ..Self::wpa2_rsne() }
         }
     }
 
@@ -317,12 +352,115 @@ mod tests {
 
     #[cfg(feature = "wpa3")]
     #[test]
+    fn test_invalid_wpa3_caps() {
+        assert!(!RsnCapabilities(0).is_wpa3_compatible(false));
+        let wpa3_caps = RsnCapabilities(0xc0);
+        assert!(wpa3_caps.is_wpa3_compatible(false));
+        let wpa2_wpa3_caps = RsnCapabilities(0x80);
+        assert!(wpa2_wpa3_caps.is_wpa3_compatible(true));
+        assert!(!wpa2_wpa3_caps.is_wpa3_compatible(false));
+        for bit in [1, 8, 9, 11, 12, 13] {
+            let caps = RsnCapabilities(wpa3_caps.0 | (1 << bit));
+            assert!(!caps.is_wpa3_compatible(false));
+            let caps = RsnCapabilities(wpa2_wpa3_caps.0 | (1 << bit));
+            assert!(!caps.is_wpa3_compatible(true));
+        }
+    }
+
+    #[test]
+    fn test_rsne_unsupported_group_data_cipher() {
+        let s_rsne = Rsne::wpa2_rsne();
+        let mut a_rsne = Rsne::wpa2_rsne();
+        a_rsne.group_data_cipher_suite = cipher::CIPHER_TKIP;
+        assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[test]
+    fn test_rsne_unsupported_pairwise_cipher() {
+        let s_rsne = Rsne::wpa2_rsne();
+        let mut a_rsne = Rsne::wpa2_rsne();
+        a_rsne.pairwise_cipher_suites = [cipher::CIPHER_TKIP].into_iter().collect();
+        assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[test]
+    fn test_rsne_unsupported_akm() {
+        let s_rsne = Rsne::wpa2_rsne();
+        let mut a_rsne = Rsne::wpa2_rsne();
+        a_rsne.akm_suites = [akm::Akm::new_dot11(1)].into_iter().collect();
+        assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[test]
+    fn test_ensure_valid_s_rsne() {
+        let s_rsne = Rsne::wpa2_rsne();
+        s_rsne.ensure_valid_s_rsne().unwrap();
+
+        let mut invalid = s_rsne.clone();
+        invalid.pairwise_cipher_suites.clear();
+        assert!(invalid.ensure_valid_s_rsne().is_err());
+        invalid.pairwise_cipher_suites.extend([CIPHER_CCMP_128; 2]);
+        assert!(invalid.ensure_valid_s_rsne().is_err());
+
+        let mut invalid = s_rsne;
+        invalid.akm_suites.clear();
+        assert!(invalid.ensure_valid_s_rsne().is_err());
+        invalid.akm_suites.push(akm::Akm::new_dot11(200));
+        assert!(invalid.ensure_valid_s_rsne().is_err());
+        invalid.akm_suites[0] = akm::AKM_PSK;
+        invalid.akm_suites.push(akm::AKM_PSK);
+        assert!(invalid.ensure_valid_s_rsne().is_err());
+    }
+
+    #[test]
+    fn test_valid_rsne() {
+        let s_rsne = Rsne::wpa2_rsne();
+        let a_rsne = Rsne::wpa2_rsne();
+        assert!(s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[test]
+    fn test_supplicant_missing_required_mpfc() {
+        let s_rsne = Rsne::wpa2_rsne();
+        let a_rsne = Rsne::wpa2_rsne_with_caps(RsnCapabilities(0xc0));
+        assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[test]
+    fn test_authenticator_missing_required_mpfc() {
+        let s_rsne = Rsne::wpa2_rsne_with_caps(RsnCapabilities(0xc0));
+        let a_rsne = Rsne::wpa2_rsne();
+        assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[test]
+    fn test_supplicant_has_invalid_mgmt_frame_protection_fields() {
+        let s_rsne = Rsne::wpa2_rsne_with_caps(RsnCapabilities(0x40));
+        // AP only cares about client's invalid setting if AP is mgmt frame protection capable
+        let a_rsne = Rsne::wpa2_rsne_with_caps(RsnCapabilities(0x80));
+
+        let result = s_rsne.is_valid_subset_of(&a_rsne);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_authenticator_has_invalid_mgmt_frame_protection_fields() {
+        // client only cares about AP's invalid setting if client is mgmt frame protection capable
+        let s_rsne = Rsne::wpa2_rsne_with_caps(RsnCapabilities(0x80));
+        let a_rsne = Rsne::wpa2_rsne_with_caps(RsnCapabilities(0x40));
+
+        let result = s_rsne.is_valid_subset_of(&a_rsne);
+        assert!(result.is_err());
+    }
+
+    #[cfg(feature = "wpa3")]
+    #[test]
     fn station_with_no_pmkids_ends_at_capabilities() {
         for method in [crate::PweMethod::Loop, crate::PweMethod::Direct] {
             let mode = Mode::Wpa3(method);
             let rsne = Rsne::for_station(mode);
             assert_eq!(rsne.len(), mode.station_ie().len());
-            assert_eq!(&rsne.into_bytes(mode)[..], mode.station_ies());
+            assert_eq!(&rsne.into_bytes()[..], mode.station_ie());
         }
     }
 
@@ -356,7 +494,7 @@ mod tests {
         let mut writer = BufferWriter::new(&mut short[..]);
         assert!(rsne.write_into(&mut writer).is_err());
         assert_eq!(writer.written(), 0);
-        let buf = rsne.into_bytes(Mode::Wpa3(crate::PweMethod::Loop));
+        let buf = rsne.into_bytes();
         assert_eq!(&buf[..], &expected_frame[..]);
     }
 }

@@ -3,21 +3,35 @@
 // found in the LICENSE file.
 
 use crate::eapol;
-#[cfg(feature = "wpa3")]
-use crate::ie::rsn::rsne::Rsne;
 use crate::key::Tk;
+use crate::key::exchange::Key;
 use crate::key::exchange::handshake::fourway::{self, Fourway, FourwayHandshakeFrame};
 use crate::key::exchange::handshake::group_key::{self, GroupKeyHandshakeFrame};
-use crate::key::exchange::{Key, compute_mic_from_buf};
 use crate::key::gtk::GtkIdentity;
 use crate::key::pmk::Pmk;
-use crate::rsna::{Dot11VerifiedKeyFrame, MAX_UPDATES, SecAssocUpdate, UpdateSink};
+#[cfg(feature = "pmf")]
+use crate::rsna::IgtkSupport;
+use crate::rsna::{
+    Dot11VerifiedKeyFrame, MAX_UPDATES, SecAssocUpdate, UpdateSink,
+    create_michael_mic_failure_report,
+};
 use crate::wlan_rsn::Error;
+#[cfg(feature = "wpa3")]
+use crate::wlan_rsn::ProtectionInfo;
 use crate::{Failure, GTK_HISTORY_CAPACITY, InstallKey, KeyType, NonceSource, Submission};
 use arrayvec::ArrayVec;
 use zerocopy::SplitByteSlice;
 
 const MAX_KEY_FRAME_RETRIES: u32 = 3;
+
+/// Backported from Fuchsia 500aa049525. A report still needs TX confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MichaelMicFailureOutcome {
+    /// A signed report was queued for transmission.
+    Reported,
+    /// No applicable TKIP key was installed or a report was already pending.
+    Ignored,
+}
 
 // In this port the PMK is transferred directly into one pairwise
 // exchange. The method owns the established PTK and wipes the PMK at M3.
@@ -34,10 +48,15 @@ impl Ptksa {
                 method_cfg.pmkid = pmk.pmkid;
                 if method_cfg.pmksa_caching_supported
                     && let Some(ref pmkid) = pmk.pmkid
+                    && let ProtectionInfo::Rsne { rsne: mut s_rsne, rsnxe } =
+                        method_cfg.protection.to_full_protection()
                 {
-                    let mut s_rsne = Rsne::for_station(method_cfg.s_protection);
                     s_rsne.pmkids = [*pmkid].into();
-                    method_cfg.cached_ies = Some(s_rsne.into_bytes(method_cfg.s_protection));
+                    let mut ies = s_rsne.into_bytes();
+                    if let Some(octet) = rsnxe {
+                        ies.extend(octet.station_ie());
+                    }
+                    method_cfg.cached_ies = Some(ies);
                 }
             }
             *self = Ptksa::Initialized { method: Fourway::new(method_cfg.clone(), pmk.pmk) };
@@ -95,7 +114,9 @@ impl EssSa {
     pub fn is_established(&self) -> bool {
         let Ptksa::Initialized { method } = &self.ptksa else { return false };
         #[cfg(feature = "pmf")]
-        if method.cfg.s_protection.requires_pmf() && self.igtksa.is_empty() {
+        if matches!(method.cfg.protection.igtk_support(), IgtkSupport::Required)
+            && self.igtksa.is_empty()
+        {
             return false;
         }
         method.ptk().is_some() && !self.gtksa.is_empty()
@@ -112,7 +133,7 @@ impl EssSa {
                 // Keep the very first entry for comparison with retransmitted M3.
                 let key = InstallKey::new(
                     KeyType::Group,
-                    self.ptksa.config().s_protection.cipher(),
+                    self.ptksa.config().mode.cipher(),
                     gtk.key_id(),
                     gtk.key_rsc(),
                     gtk.identity.tk(),
@@ -281,7 +302,7 @@ impl EssSa {
                 let frame = GroupKeyHandshakeFrame::from_verified(verified_frame, protection)?;
                 let ptk = method.ptk().ok_or(Error::UnexpectedMic)?;
                 let method = group_key::Supplicant {
-                    cfg: group_key::Config { protection, a_protection: &method.cfg.a_protection },
+                    cfg: group_key::Config { protection, ap_ies: &method.cfg.ap_ies },
                     kck: ptk.kck(),
                     kek: ptk.kek(),
                 };
@@ -311,35 +332,12 @@ impl EssSa {
             .unwrap_or_default()
             .checked_add(1)
             .ok_or(Failure::CounterExhausted)?;
-        let key_info = eapol::KeyInformation(0)
-            .with_key_descriptor_version(protection.key_descriptor_version())
-            .with_key_type(match kind {
-                KeyType::Pairwise => eapol::KeyType::PAIRWISE,
-                KeyType::Group => eapol::KeyType::GROUP_SMK,
-            })
-            .with_key_mic(true)
-            .with_secure(true)
-            .with_error(true)
-            .with_request(true);
-        let report = eapol::KeyFrameTx::new(
-            eapol::ProtocolVersion::IEEE802DOT1X2001,
-            eapol::KeyFrameFields::new(
-                protection.key_descriptor(),
-                key_info,
-                0,
-                next,
-                [0; 32],
-                [0; 16],
-                0,
-            ),
-            &[],
-            usize::from(protection.mic_size),
-        )
-        .serialize()
-        .map_err(|_| Failure::Transmit)?;
-        let mic = compute_mic_from_buf(ptk.kck(), protection, report.unfinalized_buf())
+        let key_type = match kind {
+            KeyType::Pairwise => eapol::KeyType::PAIRWISE,
+            KeyType::Group => eapol::KeyType::GROUP_SMK,
+        };
+        let report = create_michael_mic_failure_report(protection, ptk.kck(), key_type, next)
             .map_err(|_| Failure::Transmit)?;
-        let report = report.finalize_with_mic(&mic).map_err(|_| Failure::Transmit)?;
         // Preserve exactly the in-flight command, superseding all later work.
         let next = usize::from(self.pending().is_some());
         self.updates_awaiting_confirm[next] = Some(Command::Tx(report));

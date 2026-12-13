@@ -32,9 +32,16 @@ management frame protection. `wpa3` includes `pmf` and requires a 32-bit or
 64-bit target for P-256.
 
 The client supports ordinary reassociation. With `wpa3`, a driver can
-[supply a cached SAE key](INTEGRATION.md#driver-managed-sae-and-pmksa-caching).
-The driver owns the cache. The crate does not implement 802.11r, Enterprise
-authentication or AP service.
+[supply a cached SAE key](INTEGRATION.md#driver-managed-sae-and-pmksa-caching)
+that it owns.
+
+## Out of scope
+
+This crate does not implement 802.11r as upstream does not.
+
+Enterprise authentication, AP service, and OWE are currently not ported.
+Enterprise authentication and AP service are not a priority as this crate
+is largely client focused at the moment.
 
 ## Build and verify
 

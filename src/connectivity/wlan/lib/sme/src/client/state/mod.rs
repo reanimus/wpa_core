@@ -35,7 +35,7 @@ impl<R: NonceSource> Supplicant<R> {
         let cfg = current.config();
         let next = target.ptksa.config();
         let valid_target = cfg.protection == next.protection
-            && cfg.s_protection == next.s_protection
+            && cfg.mode == next.mode
             && cfg.s_addr == next.s_addr
             && cfg.a_addr != next.a_addr
             && current.ssid.is_some()

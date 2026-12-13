@@ -21,6 +21,15 @@ impl<B: SplitByteSlice> BufferReader<B> {
         Ref::from_bytes(self.read_bytes(size_of::<T>())?).ok()
     }
 
+    /// Copy a value from the wire without requiring aligned input.
+    #[cfg(any(feature = "wpa3", test))]
+    pub fn read_value<T>(&mut self) -> Option<T>
+    where
+        T: FromBytes + Immutable + Copy,
+    {
+        T::read_from_bytes(&self.read_bytes(size_of::<T>())?).ok()
+    }
+
     pub fn read_bytes(&mut self, len: usize) -> Option<B> {
         if self.bytes_remaining() >= len {
             let (head, tail) = self.buffer.take()?.split_at(len).ok()?;
@@ -33,6 +42,10 @@ impl<B: SplitByteSlice> BufferReader<B> {
 
     pub fn bytes_remaining(&self) -> usize {
         self.buffer.as_ref().map_or(0, |b| b.len())
+    }
+
+    pub fn into_remaining(self) -> B {
+        self.buffer.expect("the reader retains the unconsumed slice")
     }
 }
 
@@ -66,7 +79,18 @@ mod tests {
 
         assert!(reader.read::<Foo>().is_none());
 
-        let rest = reader.read_bytes(2).unwrap();
+        let rest = reader.into_remaining();
         assert_eq!(&[6, 7], rest);
+    }
+
+    #[test]
+    pub fn read_value() {
+        let mut data = [1u8, 2, 3, 4];
+        let mut reader = BufferReader::new(&mut data[1..]);
+
+        assert_eq!(Some(u16::from_ne_bytes([2, 3])), reader.read_value::<u16>());
+        assert_eq!(1, reader.bytes_remaining());
+        assert_eq!(None, reader.read_value::<u16>());
+        assert_eq!(reader.into_remaining(), &[4]);
     }
 }

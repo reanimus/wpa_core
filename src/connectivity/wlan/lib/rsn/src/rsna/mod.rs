@@ -7,16 +7,17 @@ pub mod esssa;
 use crate::ConfigError;
 use crate::buffer_writer::BufferWriter;
 use crate::eapol;
+use crate::ie::RsnxeOctet1;
 use crate::ie::rsn::akm::{self, Akm};
-use crate::ie::rsn::cipher::{CCMP_128, Cipher, TKIP};
-use crate::ie::rsn::rsne::Rsne;
 #[cfg(feature = "pmf")]
-use crate::ie::rsn::{cipher::CIPHER_BIP_CMAC_128, rsne::RsnCapabilities};
+use crate::ie::rsn::cipher::CIPHER_BIP_CMAC_128;
+use crate::ie::rsn::cipher::{CCMP_128, Cipher, TKIP};
+use crate::ie::rsn::rsne::{RsnCapabilities, Rsne};
 use crate::ie::wpa::WpaIe;
-use crate::key::exchange::Key;
+use crate::key::exchange::{self, Key};
 use crate::wlan_rsn::integrity::{self, integrity_algorithm};
 use crate::wlan_rsn::keywrap::{self, keywrap_algorithm};
-use crate::wlan_rsn::{Error, rsn_ensure};
+use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
 use arrayvec::ArrayVec;
 use zerocopy::SplitByteSlice;
 use zeroize::Zeroizing;
@@ -39,18 +40,24 @@ pub enum IgtkSupport {
 pub struct NegotiatedProtection {
     pub group_data: Cipher,
     pub pairwise: Cipher,
-    #[cfg(feature = "pmf")]
     pub group_mgmt: Option<Cipher>,
     pub akm: Akm,
     pub mic_size: u16,
     pub protection_type: ProtectionType,
     // Some networks carry RSN capabilities.
     // To construct a valid RSNE, these capabilities must be tracked.
-    #[cfg(feature = "pmf")]
     caps: Option<RsnCapabilities>,
+    pub rsnxe: Option<RsnxeOctet1>,
 }
 
 impl NegotiatedProtection {
+    pub fn from_protection(protection: &ProtectionInfo) -> Result<Self, ConfigError> {
+        match protection {
+            ProtectionInfo::Rsne { rsne, rsnxe } => Self::from_rsne(rsne, *rsnxe),
+            ProtectionInfo::LegacyWpa(wpa) => Self::from_legacy_wpa(wpa),
+        }
+    }
+
     pub fn key_descriptor(&self) -> eapol::KeyDescriptor {
         match self.protection_type {
             ProtectionType::LegacyWpa1 => eapol::KeyDescriptor::LEGACY_WPA1,
@@ -82,24 +89,20 @@ impl NegotiatedProtection {
 
     /// Validates this RSNE contains only one of each cipher type and only one AKM with
     /// a defined number of MIC bytes, and produces a corresponding negotiated protection scheme.
-    pub fn from_rsne(rsne: &Rsne) -> Result<Self, ConfigError> {
-        let ([pairwise], [akm]) =
-            (rsne.pairwise_cipher_suites.as_slice(), rsne.akm_suites.as_slice())
-        else {
-            return Err(ConfigError::UnsupportedMode);
-        };
+    pub fn from_rsne(rsne: &Rsne, rsnxe: Option<RsnxeOctet1>) -> Result<Self, ConfigError> {
+        rsne.ensure_valid_s_rsne()?;
+        let akm = rsne.akm_suites[0];
         let mic_size = akm.mic_bytes().ok_or(ConfigError::UnsupportedMode)?;
 
         Ok(Self {
             group_data: rsne.group_data_cipher_suite,
-            pairwise: *pairwise,
-            #[cfg(feature = "pmf")]
+            pairwise: rsne.pairwise_cipher_suites[0],
             group_mgmt: rsne.group_mgmt_cipher_suite,
-            #[cfg(feature = "pmf")]
-            caps: rsne.rsn_capabilities,
-            akm: *akm,
+            akm,
             mic_size,
             protection_type: ProtectionType::Rsne,
+            caps: rsne.rsn_capabilities,
+            rsnxe,
         })
     }
 
@@ -116,14 +119,39 @@ impl NegotiatedProtection {
         Ok(Self {
             group_data,
             pairwise,
-            #[cfg(feature = "pmf")]
             group_mgmt: None,
-            #[cfg(feature = "pmf")]
-            caps: None,
             akm,
             mic_size,
             protection_type: ProtectionType::LegacyWpa1,
+            caps: None,
+            rsnxe: None,
         })
+    }
+
+    /// Converts this `NegotiatedProtection` into a `ProtectionInfo` that may be written into 802.11
+    /// frames.
+    #[cfg(any(feature = "wpa3", test))]
+    pub fn to_full_protection(&self) -> ProtectionInfo {
+        match self.protection_type {
+            ProtectionType::Rsne => ProtectionInfo::Rsne {
+                rsne: Rsne {
+                    group_data_cipher_suite: self.group_data,
+                    pairwise_cipher_suites: [self.pairwise].into_iter().collect(),
+                    group_mgmt_cipher_suite: self.group_mgmt,
+                    akm_suites: [self.akm].into_iter().collect(),
+                    rsn_capabilities: self.caps,
+                    version: crate::ie::rsn::rsne::VERSION,
+                    #[cfg(feature = "wpa3")]
+                    pmkids: ArrayVec::new(),
+                },
+                rsnxe: self.rsnxe,
+            },
+            ProtectionType::LegacyWpa1 => ProtectionInfo::LegacyWpa(WpaIe {
+                multicast_cipher: self.group_data,
+                unicast_cipher_list: [self.pairwise].into_iter().collect(),
+                akm_list: [self.akm].into_iter().collect(),
+            }),
+        }
     }
 
     #[cfg(feature = "pmf")]
@@ -386,6 +414,32 @@ pub fn derive_key_descriptor_version(
     }
 }
 
+/// Builds a KCK-signed EAPOL-Key Michael MIC Failure Report (IEEE 802.11-2020 12.7.2, 12.5.2.4).
+pub(crate) fn create_michael_mic_failure_report(
+    protection: &NegotiatedProtection,
+    kck: &[u8],
+    key_type: eapol::KeyType,
+    replay_counter: u64,
+) -> Result<eapol::KeyFrameBuf, Error> {
+    let descriptor = protection.key_descriptor();
+    let key_info = eapol::KeyInformation::default()
+        .with_key_descriptor_version(protection.key_descriptor_version())
+        .with_key_type(key_type)
+        .with_key_mic(true)
+        .with_secure(true)
+        .with_error(true)
+        .with_request(true);
+    let frame = eapol::KeyFrameTx::new(
+        eapol::ProtocolVersion::IEEE802DOT1X2001,
+        eapol::KeyFrameFields::new(descriptor, key_info, 0, replay_counter, [0; 32], [0; 16], 0),
+        &[],
+        usize::from(protection.mic_size),
+    )
+    .serialize()?;
+    let mic = exchange::compute_mic_from_buf(kck, protection, frame.unfinalized_buf())?;
+    frame.finalize_with_mic(&mic[..]).map_err(Into::into)
+}
+
 pub enum SecAssocUpdate {
     TxEapolKeyFrame {
         frame: eapol::KeyFrameBuf,
@@ -411,19 +465,19 @@ mod tests {
         let mode = Mode::Wpa2(crate::Cipher::Ccmp128);
         let (_, mut rsne) = rsne::from_bytes(mode.station_ie(), mode).unwrap();
         let protection =
-            NegotiatedProtection::from_rsne(&rsne).expect("could not create negotiated RSNE");
+            NegotiatedProtection::from_rsne(&rsne, None).expect("could not create negotiated RSNE");
         assert_eq!(protection.pairwise, CIPHER_CCMP_128);
         assert_eq!(protection.group_data, CIPHER_CCMP_128);
         assert_eq!(protection.akm, AKM_PSK);
         assert_eq!(usize::from(protection.mic_size), eapol::MIC_LEN);
 
         rsne.pairwise_cipher_suites.clear();
-        NegotiatedProtection::from_rsne(&rsne).expect_err("missing pairwise cipher");
+        NegotiatedProtection::from_rsne(&rsne, None).expect_err("missing pairwise cipher");
         rsne.pairwise_cipher_suites.push(CIPHER_CCMP_128);
         rsne.akm_suites.clear();
-        NegotiatedProtection::from_rsne(&rsne).expect_err("missing AKM");
+        NegotiatedProtection::from_rsne(&rsne, None).expect_err("missing AKM");
         rsne.akm_suites.push(AKM_PSK);
         rsne.akm_suites.push(AKM_PSK);
-        NegotiatedProtection::from_rsne(&rsne).expect_err("multiple AKM suites");
+        NegotiatedProtection::from_rsne(&rsne, None).expect_err("multiple AKM suites");
     }
 }

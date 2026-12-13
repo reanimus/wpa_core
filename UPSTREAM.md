@@ -43,7 +43,8 @@ with [tools/vectors.py](tools/vectors.py).
 | Keep the pending PTK and ANonce after an M3 with a bad MIC. | [f4a27ce7735] |
 | Send signed TKIP Michael MIC failure reports and distinguish reported from ignored failures. | [a1aa892e05a], [500aa049525] |
 | Check SAE commit scalar length and range before group arithmetic. | [7bf73f99761] |
-| Include the station RSNXE in message 2 only for SAE H2E. | [94d0f7be9f7] |
+| Return paired AP and station `ProtectionInfo` values from the SME. | [2a870544dd1] |
+| Carry the station RSNXE through negotiation and include it in message 2 only for SAE H2E. | [94d0f7be9f7] |
 | Reject TKIP for WPA3. | [48bd8255021] |
 | Enforce the declared EAPOL body length and reject truncated key data elements. | [2efc3674ed1], [637cafb9e48] |
 
@@ -56,6 +57,7 @@ RSNE ([0cf3fa0457a]).
 [a1aa892e05a]: https://fuchsia.googlesource.com/fuchsia/+/a1aa892e05abf9392ea2767f4cbe81fcbf51cc60
 [500aa049525]: https://fuchsia.googlesource.com/fuchsia/+/500aa049525d25b2e170ffe472e5e22d3c4b7518
 [7bf73f99761]: https://fuchsia.googlesource.com/fuchsia/+/7bf73f99761d608ceef5d86e78135f65f5a6e000
+[2a870544dd1]: https://fuchsia.googlesource.com/fuchsia/+/2a870544dd1dbfc74172628e1790b23c1dc90134
 [94d0f7be9f7]: https://fuchsia.googlesource.com/fuchsia/+/94d0f7be9f7926c1de96d9f9f9b43ed78ad61679
 [48bd8255021]: https://fuchsia.googlesource.com/fuchsia/+/48bd8255021c9809763049b190991936c712f2d5
 [2efc3674ed1]: https://fuchsia.googlesource.com/fuchsia/+/2efc3674ed157bfed1f89e5a90ef48b2f6f7d1cf
