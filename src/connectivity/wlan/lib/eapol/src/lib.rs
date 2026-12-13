@@ -17,7 +17,7 @@ pub const MIC_LEN: usize = 16;
 const HEADER_LEN: usize =
     mem::size_of::<EapolFields>() + mem::size_of::<KeyFrameFields>() + MIC_LEN + KEY_DATA_LEN_BYTES;
 pub const MAX_KEY_DATA_LEN: usize = MAX_EAPOL_LEN - HEADER_LEN;
-// M2 must fit the complete security elements sent in the association request.
+// M2 carries the station security elements. The OWE public key stays in the association request.
 const MAX_TX_LEN: usize = HEADER_LEN + crate::ie::MAX_STATION_IES_LEN;
 
 #[derive(Debug, Error)]

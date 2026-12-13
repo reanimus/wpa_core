@@ -63,12 +63,20 @@ impl RsnxeOctet1 {
     }
 }
 
-// WPA1 needs 24 bytes. The largest SAE request carries a 22-byte RSNE,
+// Elements carried in EAPOL message 2. WPA1 needs 24 bytes. SAE can use a 22-byte RSNE,
 // a two-byte count and one PMKID inside it, then the three-byte H2E RSNXE.
 pub(crate) const MAX_STATION_IES_LEN: usize =
     if cfg!(feature = "wpa3") { 22 + 2 + 16 + 3 } else { 24 };
 #[cfg(feature = "wpa3")]
 pub(crate) type StationIes = arrayvec::ArrayVec<u8, MAX_STATION_IES_LEN>;
+
+// RFC 8110 section 4.3. The extra association element contains the extension
+// ID, a little-endian group number and the compact group 19 public key.
+#[cfg(feature = "owe")]
+pub(crate) const OWE_DH_BODY_LEN: u8 = 1 + 2 + 32;
+#[cfg(feature = "owe")]
+pub(crate) const OWE_REQUEST_LEN: usize =
+    Mode::Owe.rsne().len() + size_of::<Header>() + OWE_DH_BODY_LEN as usize;
 
 // An AP RSNE has up to 20 bytes outside its two selector lists, including
 // capabilities, a zero PMKID count and the group management cipher. WPA1

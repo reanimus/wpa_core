@@ -1,5 +1,6 @@
 //! Portable association interface for the f33 OWE client.
 use crate::driver::state::{initiate_owe, parse_diffie_hellman_param_from_ies};
+use crate::ie::OWE_REQUEST_LEN;
 use crate::{Association, ConfigError, NonceSource};
 
 /// Failure during an Opportunistic Wireless Encryption exchange.
@@ -23,7 +24,7 @@ pub enum OweError {
     /// The association response came from a different BSSID.
     #[error("unexpected OWE peer")]
     UnexpectedBssid,
-    /// A handshake event arrived in the wrong state.
+    /// A handshake event arrived in the wrong state or produced an unexpected update.
     #[error("unexpected OWE event")]
     UnexpectedEvent,
 }
@@ -36,7 +37,7 @@ pub enum OweError {
 /// Dropping the attempt discards the private key.
 pub struct Owe {
     pub(crate) association: Association,
-    request: [u8; 59],
+    request: [u8; OWE_REQUEST_LEN],
 }
 
 impl Owe {
@@ -64,7 +65,7 @@ impl Owe {
     /// The RSNE is followed by the Diffie-Hellman Parameter element.
     /// Copy both unchanged. Only the RSNE goes into EAPOL message 2.
     #[must_use]
-    pub fn association_ies(&self) -> &[u8; 59] {
+    pub fn association_ies(&self) -> &[u8; OWE_REQUEST_LEN] {
         &self.request
     }
 

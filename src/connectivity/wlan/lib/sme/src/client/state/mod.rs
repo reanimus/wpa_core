@@ -13,14 +13,27 @@ use crate::{Mode, Owe, OweError, ie};
 pub(crate) fn initiate_owe(
     association: &mut Association,
     source: &mut impl NonceSource,
-) -> Result<[u8; 59], OweError> {
+) -> Result<[u8; ie::OWE_REQUEST_LEN], OweError> {
+    use crate::append::Append;
+    use crate::buffer_writer::BufferWriter;
+    use zerocopy::IntoBytes;
+
     let public_key = association.ptksa.initiate_owe(source)?;
-    // RFC 8110 section 4.3. The association-only DH element follows the RSNE.
-    let mut ies = [0; 59];
-    ies[..22].copy_from_slice(association.station_ies());
-    ies[22..25].copy_from_slice(&[ie::Id::EXTENSION.0, 35, ie::ExtendedId::DIFFIE_HELLMAN_PARAM.0]);
-    ies[25..27].copy_from_slice(&public_key.group_id.to_le_bytes());
-    ies[27..].copy_from_slice(&public_key.key);
+    let mut ies = [0; ie::OWE_REQUEST_LEN];
+    let mut writer = BufferWriter::new(&mut ies[..]);
+    let header = ie::Header { id: ie::Id::EXTENSION, body_len: ie::OWE_DH_BODY_LEN };
+    for part in [
+        association.station_ies(),
+        header.as_bytes(),
+        ie::ExtendedId::DIFFIE_HELLMAN_PARAM.as_bytes(),
+        &public_key.group_id.to_le_bytes(),
+        &public_key.key,
+    ] {
+        writer.append_bytes(part).map_err(|_| OweError::UnexpectedEvent)?;
+    }
+    if writer.remaining() != 0 {
+        return Err(OweError::UnexpectedEvent);
+    }
     Ok(ies)
 }
 
