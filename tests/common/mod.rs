@@ -44,6 +44,7 @@ pub fn prefix(mode: Mode) -> &'static str {
         Mode::Wpa3(wpa_core::PweMethod::Direct) => "h2e",
         #[cfg(feature = "owe")]
         Mode::Owe => "owe",
+        _ => panic!("missing fixture for {mode:?}"),
     }
 }
 

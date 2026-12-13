@@ -11,12 +11,11 @@ For an existing integration, see [recovery](#disconnect-and-recover),
 
 ## Set up the station
 
-Add `wpa_core` to your application's `Cargo.toml`. This example assumes
-the two checkouts are siblings.
+Add `wpa_core` to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-wpa_core = { path = "../wpa_core" }
+wpa_core = "33.0.0"
 ```
 
 Your platform owns the radio, packet protection and key installation.
@@ -118,9 +117,14 @@ same borrowed request. **Confirm each action in under one second.**
 | `Action::Install(key)` | The driver has installed the [data key](#key-installation-and-replay) and finished synchronizing. |
 | `Action::InstallIgtk(key)` with `pmf` | The driver has installed the management key and initial packet number and is enforcing [PMF](#protected-management-frames). |
 
-Report `Submission::Failed` on failure. A **synchronous driver** can use
-this loop after each event. Read the clock after each operation so its
-duration counts toward the deadline.
+Another dependency can enable features that add variants to `Action`,
+`Mode` and `Failure`. Include a wildcard arm when matching these enums.
+Report `Submission::Failed` for failed or unsupported actions, reject
+unsupported modes and [clear the link](#disconnect-and-recover) for every
+failure, including ones you don't recognize.
+
+A **synchronous driver** can use this loop after each event. Read the
+clock after each operation so its duration counts toward the deadline.
 
 ```rust
 use wpa_core::{Action, Error, NonceSource, Submission, Supplicant};

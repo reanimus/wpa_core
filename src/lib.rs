@@ -3,7 +3,9 @@
 //! The protocol baseline is [Fuchsia f33](https://fuchsia.googlesource.com/fuchsia/+/08effcaa9f747b896c2a78b44aa2c939e53297c9/src/connectivity/wlan/lib/).
 //! See `UPSTREAM.md` in the crate for the port's adaptations and backports.
 //!
-//! WPA and WPA2 PSK are enabled by default. The experimental `pmf` feature
+//! **This crate is experimental.** Treat it as unaudited.
+//!
+//! WPA and WPA2 PSK are enabled by default. The `pmf` feature
 //! adds WPA2 with mandatory protected management frames. The optional
 //! `wpa3` (SAE) and `owe` (Enhanced Open) features each enable `pmf`.
 //! All three need management frame protection, BIP-CMAC-128, replay checks

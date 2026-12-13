@@ -59,6 +59,27 @@ pub struct ActionId {
 }
 
 /// A borrowed request. Only one request may be in flight.
+///
+/// Other dependencies can enable features that add actions. A driver that
+/// supports only EAPOL and data keys can reject all other requests as follows.
+///
+/// ```
+/// use wpa_core::{Action, InstallKey, Submission};
+///
+/// # #[deny(unreachable_patterns)]
+/// fn submit(
+///     action: Action<'_>,
+///     transmit: impl FnOnce(&[u8]) -> Submission,
+///     install: impl FnOnce(&InstallKey) -> Submission,
+/// ) -> Submission {
+///     match action {
+///         Action::Transmit(packet) => transmit(packet),
+///         Action::Install(key) => install(key),
+///         _ => Submission::Failed,
+///     }
+/// }
+/// ```
+#[non_exhaustive]
 pub enum Action<'a> {
     /// Submit the complete EAPOL PDU to the associated peer.
     Transmit(&'a [u8]),
@@ -109,8 +130,9 @@ pub enum Status {
 }
 
 /// The association is invalid. Close the data path, clear driver keys and
-/// unwind the link before another attempt.
+/// unwind the link before another attempt, even for an unrecognized failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Failure {
     /// The nonce source failed or returned an unusable station nonce.
     #[error("could not obtain a valid SNonce")]

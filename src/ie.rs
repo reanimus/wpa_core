@@ -144,7 +144,9 @@ impl crate::PweMethod {
 }
 
 /// The caller explicitly selects one mode. There is no fallback.
+/// Reject any mode the driver does not support.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mode {
     /// RSN with the PSK authentication suite.
     Wpa2(Cipher),

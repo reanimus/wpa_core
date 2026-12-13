@@ -4,6 +4,8 @@
 and Wi-Fi Enhanced Open (OWE). It follows upstream Fuchsia releases,
 supports `no_std` with `alloc` and uses only Rust-native dependencies.
 
+**This crate is experimental.** Treat it as unaudited.
+
 ## Using wpa_core
 
 The application/device platform handles access point scanning/association and
