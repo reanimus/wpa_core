@@ -47,7 +47,7 @@ impl SecurityContext<'_> {
         Ok((a_wpa_ie, s_wpa_ie))
     }
 
-    /// Gets the authenticator and supplicant RSNEs for Personal modes from the associated BSS.
+    /// Gets the authenticator and supplicant RSNEs from the associated BSS.
     fn authenticator_supplicant_rsne(&self) -> Result<(Rsne, Rsne), ConfigError> {
         let (_, a_rsne) = rsne::from_bytes(self.ie, self.mode).map_err(ie_error)?;
         if let Some(mgmt) = a_rsne.group_mgmt_cipher_suite
@@ -71,7 +71,11 @@ impl SecurityContext<'_> {
         {
             return Err(UnsupportedMode);
         }
-        let s_rsne = a_rsne.derive_s_rsne(self.mode)?;
+        let s_rsne = match self.mode {
+            #[cfg(feature = "owe")]
+            Mode::Owe => a_rsne.derive_owe_s_rsne()?,
+            _ => a_rsne.derive_s_rsne(self.mode)?,
+        };
         Ok((a_rsne, s_rsne))
     }
 
@@ -177,6 +181,8 @@ mod tests {
             Mode::Wpa3(crate::PweMethod::Loop),
             #[cfg(feature = "wpa3")]
             Mode::Wpa3(crate::PweMethod::Direct),
+            #[cfg(feature = "owe")]
+            Mode::Owe,
         ] {
             let rsnxe = (!mode.legacy()).then_some(&[244, 2, 0x11, 0x80][..]);
             #[cfg(feature = "wpa3")]
@@ -198,5 +204,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn protection_from_owe() {
+        let mode = Mode::Owe;
+        let protection =
+            SecurityContext { mode, ie: mode.station_ie(), rsnxe: None }.negotiate().unwrap();
+        assert_eq!(protection.akm, crate::ie::rsn::akm::AKM_OWE);
+        assert_eq!(protection.key_descriptor_version(), 0);
+        assert_eq!(protection.mic_size, 16);
+        assert!(matches!(protection.igtk_support(), crate::rsna::IgtkSupport::Required));
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn protection_from_owe_no_security_support_features() {
+        let mut ie = Mode::Owe.station_ie().to_vec();
+        ie[20] = 0;
+        assert_eq!(Mode::Owe.validate_ap(&ie, None), Err(UnsupportedMode));
     }
 }

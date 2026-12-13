@@ -97,7 +97,7 @@ pub struct Config {
     // Retaining both 16-entry suite lists for each peer would duplicate them.
     pub protection: NegotiatedProtection,
     pub ap_ies: ApIes,
-    #[cfg(feature = "wpa3")]
+    #[cfg(any(feature = "wpa3", feature = "owe"))]
     pub pmkid: Option<pmkid::Pmkid>,
     #[cfg(feature = "wpa3")]
     pub cached_ies: Option<crate::ie::StationIes>,
@@ -122,7 +122,7 @@ impl Config {
             mode,
             protection,
             ap_ies,
-            #[cfg(feature = "wpa3")]
+            #[cfg(any(feature = "wpa3", feature = "owe"))]
             pmkid: None,
             #[cfg(feature = "wpa3")]
             cached_ies: None,
@@ -175,7 +175,7 @@ fn validate_message_1<B: SplitByteSlice>(
         Error::InvalidRsc(MessageNumber::Message1.into())
     );
 
-    // A PMKID KDE is optional. When present in SAE it must identify the
+    // A PMKID KDE is optional. When present in SAE or OWE it must identify the
     // exchange with this AP, even on retries and before queue admission.
     if !frame.key_data.is_empty() {
         rsn_ensure!(
@@ -188,7 +188,7 @@ fn validate_message_1<B: SplitByteSlice>(
             .strip_prefix(&[221, 20, 0, 15, 172, 4])
             .ok_or(Error::InvalidKeyDataContent)?;
         pmkid::new(pmkid).map_err(|_| Error::InvalidKeyDataContent)?;
-        #[cfg(feature = "wpa3")]
+        #[cfg(any(feature = "wpa3", feature = "owe"))]
         if let Some(expected) = cfg.pmkid {
             rsn_ensure!(pmkid == expected, Error::InvalidKeyDataContent);
         }

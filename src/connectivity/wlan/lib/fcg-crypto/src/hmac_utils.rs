@@ -37,7 +37,7 @@ pub fn kdf_hash_length(key: &[u8], label: &str, context: &[u8], result: &mut [u8
     }
 }
 
-#[cfg(any(feature = "wpa3", test))]
+#[cfg(any(feature = "wpa3", feature = "owe", test))]
 /// IEEE Std. 802.11-2020 12.4.4.2.3/12.4.4.3.3, IETF RFC 5869
 /// A KDF to "extract" entropy from a short key (named "H" or "HKDF-Extract" in the specification).
 pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
@@ -46,11 +46,12 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
     finish(hmac)
 }
 
-#[cfg(any(feature = "wpa3", test))]
+#[cfg(any(feature = "wpa3", feature = "owe", test))]
 /// IEEE Std. 802.11-2020 12.4.4.2.3/12.4.4.3.3, IETF RFC 5869
 /// A KDF to "expand" entropy into a long key (named "H" and "HKDF-Expand" in the specification).
-pub fn hkdf_expand(prk: &[u8], info: &str) -> Zeroizing<[u8; 48]> {
-    let mut result = Zeroizing::new([0; 48]);
+pub fn hkdf_expand<const N: usize>(prk: &[u8], info: &str) -> Zeroizing<[u8; N]> {
+    const { assert!(N <= 255 * 32) };
+    let mut result = Zeroizing::new([0; N]);
     let mut prev_digest: Option<Zeroizing<[u8; 32]>> = None;
     for (counter, chunk) in (1u8..).zip(result.chunks_mut(32)) {
         let mut hmac = hmac_sha256(prk);
@@ -178,9 +179,9 @@ mod tests {
     #[test]
     fn test_hkdf_expand() {
         let prk = hex::decode(TEST_PRK).unwrap();
-        let okm_1 = hkdf_expand(&prk, TEST_INFO_1);
+        let okm_1 = hkdf_expand::<48>(&prk, TEST_INFO_1);
         assert_eq!(hex::encode(&okm_1[..]), TEST_OKM_1);
-        let okm_2 = hkdf_expand(&prk, TEST_INFO_2);
+        let okm_2 = hkdf_expand::<48>(&prk, TEST_INFO_2);
         assert_eq!(hex::encode(&okm_2[..]), TEST_OKM_2);
     }
 

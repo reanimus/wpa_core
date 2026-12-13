@@ -4,11 +4,20 @@
 
 pub mod psk;
 
+#[cfg(any(feature = "wpa3", feature = "owe"))]
+use crate::NonceSource;
 use crate::key::Pmk;
+#[cfg(feature = "owe")]
+use {
+    crate::OweError,
+    crate::ie::rsn::akm::AKM_OWE,
+    crate::rsna::OwePublicKey,
+    crate::wlan_fcg_crypto::owe::{self, ClientOweHandshake},
+};
 #[cfg(feature = "wpa3")]
 use {
     crate::wlan_fcg_crypto::sae::{self, PweMethod, SaeHandshake, frame},
-    crate::{NonceSource, SaeStatus, SaeTimeout, SaeUpdates},
+    crate::{SaeStatus, SaeTimeout, SaeUpdates},
     zeroize::Zeroizing,
 };
 
@@ -33,11 +42,20 @@ pub struct SaeData {
     timeout: Option<SaeTimeout>,
 }
 
+#[cfg(feature = "owe")]
+pub(crate) struct OweData {
+    pmk: Option<owe::Key>,
+    handshake: owe::OweHandshakeImpl,
+}
+
 // Authentication ends at the PMK handoff. Keep the software exchange inline
-// during SAE only. An established association never retains a second PMK.
+// during SAE or OWE. An established association never retains a second PMK.
 #[cfg_attr(feature = "wpa3", expect(clippy::large_enum_variant, reason = "allocation-free SAE"))]
 pub(crate) enum Method {
     Psk(Option<psk::Psk>),
+    #[cfg(feature = "owe")]
+    Owe(OweData),
+
     #[cfg(feature = "wpa3")]
     Sae(SaeData),
     #[cfg(feature = "wpa3")]
@@ -50,14 +68,18 @@ impl Method {
     pub fn take_pmk(&mut self) -> Option<Pmk> {
         match self {
             Method::Psk(psk) => psk.take().map(Pmk::from_pmk),
+            #[cfg(feature = "owe")]
+            Method::Owe(owe_data) => {
+                owe_data.pmk.take().map(|key| Pmk::with_pmkid(key.pmk, key.pmkid))
+            }
             #[cfg(feature = "wpa3")]
             Method::Sae(sae_data) => {
                 let key = sae_data.pmk.take()?;
                 sae_data.timeout = None;
-                Some(Pmk::from_sae(key.pmk, key.pmkid))
+                Some(Pmk::with_pmkid(key.pmk, key.pmkid))
             }
             #[cfg(feature = "wpa3")]
-            Method::DriverSae(key) => key.take().map(|key| Pmk::from_sae(key.pmk, key.pmkid)),
+            Method::DriverSae(key) => key.take().map(|key| Pmk::with_pmkid(key.pmk, key.pmkid)),
         }
     }
 }
@@ -174,6 +196,40 @@ impl Method {
     }
 }
 
+#[cfg(feature = "owe")]
+impl Method {
+    pub fn new_owe() -> Result<Self, OweError> {
+        let handshake = owe::new_client_owe_handshake(19, AKM_OWE)?;
+        Ok(Method::Owe(OweData { pmk: None, handshake }))
+    }
+
+    pub fn initiate_owe(
+        &mut self,
+        source: &mut impl NonceSource,
+    ) -> Result<OwePublicKey, OweError> {
+        match self {
+            Method::Owe(owe_data) => {
+                let mut owe_update_sink = owe::OweUpdateSink::default();
+                owe_data.handshake.initiate_owe(&mut owe_update_sink, source)?;
+                process_owe_updates(owe_data, owe_update_sink).ok_or(OweError::UnexpectedEvent)
+            }
+            _ => Err(OweError::UnexpectedEvent),
+        }
+    }
+
+    pub fn on_owe_public_key_rx(&mut self, group: u16, public_key: &[u8]) -> Result<(), OweError> {
+        match self {
+            Method::Owe(owe_data) => {
+                let mut owe_update_sink = owe::OweUpdateSink::default();
+                owe_data.handshake.handle_public_key(&mut owe_update_sink, group, public_key)?;
+                process_owe_updates(owe_data, owe_update_sink);
+                Ok(())
+            }
+            _ => Err(OweError::UnexpectedEvent),
+        }
+    }
+}
+
 // The driver request or roam ID already identifies the pending method.
 // Materialize it only for its one callback, then move the PMK into the
 // PTKSA. No SAE handshake or second key copy stays in an established link.
@@ -221,6 +277,20 @@ fn process_sae_updates(
     }
     assoc_update_sink.status = sae_data.status;
     assoc_update_sink.timeout = sae_data.timeout;
+}
+
+#[cfg(feature = "owe")]
+fn process_owe_updates(
+    owe_data: &mut OweData,
+    mut owe_update_sink: owe::OweUpdateSink,
+) -> Option<OwePublicKey> {
+    match owe_update_sink.pop()? {
+        owe::OweUpdate::TxPublicKey { group_id, key } => Some(OwePublicKey { group_id, key }),
+        owe::OweUpdate::Success { key } => {
+            owe_data.pmk = Some(key);
+            None
+        }
+    }
 }
 
 #[cfg(all(test, feature = "wpa3"))]
@@ -322,5 +392,46 @@ mod test {
         assert_eq!(*pmk.pmk, [0xcc; 32]);
         assert_eq!(pmk.pmkid, Some([0xdd; 16]));
         assert!(auth.take_pmk().is_none());
+    }
+}
+
+#[cfg(all(test, feature = "owe"))]
+mod owe_tests {
+    use super::*;
+
+    #[test]
+    fn owe_initiates_and_handles_public_key() {
+        const AP_PUBLIC_KEY: [u8; 32] = [
+            0xa9, 0x8c, 0x47, 0xc5, 0xbd, 0xcf, 0x1d, 0x5e, 0x2c, 0x3c, 0x95, 0x8e, 0x10, 0xf3,
+            0x71, 0x61, 0xc4, 0x61, 0x02, 0x13, 0x22, 0xb2, 0x95, 0xf6, 0xc7, 0x81, 0x1e, 0xf8,
+            0x14, 0xc6, 0x03, 0x17,
+        ];
+        let mut auth = Method::new_owe().expect("Failed to construct OWE auth method");
+        let OwePublicKey { group_id, key } = auth
+            .initiate_owe(&mut |out: &mut [u8; 32]| {
+                out.fill(2);
+                Ok(())
+            })
+            .expect("OWE handshake should initiate");
+        assert_eq!(group_id, 19);
+        assert_ne!(key, [0; 32]);
+        assert!(auth.take_pmk().is_none());
+
+        auth.on_owe_public_key_rx(group_id, &AP_PUBLIC_KEY)
+            .expect("OWE handshake should handle public key");
+        let pmk = auth.take_pmk().unwrap();
+        assert!(!pmk.pmk.is_empty());
+        assert!(pmk.pmkid.is_some());
+        assert!(auth.take_pmk().is_none());
+    }
+
+    #[test]
+    fn psk_rejects_owe() {
+        let mut auth = Method::Psk(None);
+        assert!(matches!(
+            auth.initiate_owe(&mut |_: &mut [u8; 32]| unreachable!()),
+            Err(OweError::UnexpectedEvent)
+        ));
+        assert_eq!(auth.on_owe_public_key_rx(19, &[0; 32]), Err(OweError::UnexpectedEvent));
     }
 }

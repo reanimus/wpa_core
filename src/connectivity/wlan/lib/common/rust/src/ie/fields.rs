@@ -38,3 +38,11 @@ impl RsnxeOctet1 {
         Self((self.0 & !(1 << 5)) | ((value as u8) << 5))
     }
 }
+
+#[cfg(feature = "owe")]
+/// IEEE Std 802.11-2024, 9.4.2.312
+#[derive(Debug)]
+pub struct DiffieHellmanParamView<B: ByteSlice> {
+    pub group: u16,
+    pub public_key: B,
+}

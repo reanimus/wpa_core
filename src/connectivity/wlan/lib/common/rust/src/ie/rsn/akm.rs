@@ -13,12 +13,16 @@ pub const PSK: u8 = 2;
 pub const PSK_SHA256: u8 = 6;
 #[cfg(feature = "pmf")]
 pub const SAE: u8 = 8;
+#[cfg(feature = "pmf")]
+pub const OWE: u8 = 18;
 
 pub const AKM_PSK: Akm = Akm::new_dot11(PSK);
 #[cfg(feature = "pmf")]
 pub const AKM_PSK_SHA256: Akm = Akm::new_dot11(PSK_SHA256);
 #[cfg(feature = "wpa3")]
 pub const AKM_SAE: Akm = Akm::new_dot11(SAE);
+#[cfg(feature = "owe")]
+pub const AKM_OWE: Akm = Akm::new_dot11(OWE);
 
 #[derive(PartialOrd, PartialEq, Eq, Clone, Copy)]
 pub struct Akm {
@@ -45,6 +49,8 @@ impl Akm {
             PSK_SHA256 => true,
             #[cfg(feature = "wpa3")]
             SAE => true,
+            #[cfg(feature = "owe")]
+            OWE => true,
             _ => false,
         }
     }

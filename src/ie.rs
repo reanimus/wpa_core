@@ -8,20 +8,46 @@ use thiserror::Error;
 
 #[path = "connectivity/wlan/lib/common/rust/src/ie/fields.rs"]
 mod fields;
+#[cfg(feature = "owe")]
+#[path = "connectivity/wlan/lib/common/rust/src/ie/id.rs"]
+mod id;
+#[cfg(feature = "owe")]
+#[path = "connectivity/wlan/lib/common/rust/src/ie/owe_transition.rs"]
+pub(crate) mod owe_transition;
 #[path = "connectivity/wlan/lib/common/rust/src/ie/parse.rs"]
 mod parse;
+#[cfg(feature = "owe")]
+#[path = "connectivity/wlan/lib/common/rust/src/ie/reader.rs"]
+mod reader;
 #[path = "connectivity/wlan/lib/common/rust/src/ie/rsn/mod.rs"]
 pub mod rsn;
 #[path = "connectivity/wlan/lib/common/rust/src/ie/wpa/mod.rs"]
 pub mod wpa;
 
 pub(crate) use fields::RsnxeOctet1;
+#[cfg(feature = "owe")]
+pub(crate) use id::{ExtendedId, Id, IeType};
+#[cfg(feature = "owe")]
+pub(crate) use parse::parse_diffie_hellman_param;
 use parse::parse_rsnxe;
+#[cfg(feature = "owe")]
+pub(crate) use reader::IeSummaryIter;
 use rsn::{
     akm::{self, PSK},
     cipher,
     rsne::ID as RSN,
 };
+#[cfg(feature = "owe")]
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+#[cfg(feature = "owe")]
+#[repr(C, packed)]
+#[derive(IntoBytes, KnownLayout, FromBytes, Immutable, Unaligned)]
+pub struct Header {
+    pub id: Id,
+    pub body_len: u8,
+}
+
 pub const VENDOR: u8 = 221;
 pub const RSNXE: u8 = 244;
 pub const WPA_TYPE: [u8; 4] = [0, 0x50, 0xf2, wpa::VENDOR_SPECIFIC_TYPE];
@@ -126,6 +152,10 @@ pub enum Mode {
     /// Use [`crate::Sae`] or [`crate::DriverSae`] to prepare the association.
     #[cfg(feature = "wpa3")]
     Wpa3(crate::PweMethod),
+    /// Wi-Fi Enhanced Open (OWE, group 19), CCMP-128 and mandatory PMF.
+    /// Prepare the request with [`crate::Owe`]. OWE does not authenticate the AP.
+    #[cfg(feature = "owe")]
+    Owe,
 }
 
 impl Mode {
@@ -138,6 +168,8 @@ impl Mode {
             Self::Wpa2Pmf | Self::Wpa2PmfSha256 => Cipher::Ccmp128,
             #[cfg(feature = "wpa3")]
             Self::Wpa3(_) => Cipher::Ccmp128,
+            #[cfg(feature = "owe")]
+            Self::Owe => Cipher::Ccmp128,
         }
     }
 
@@ -168,6 +200,8 @@ impl Mode {
             Self::Wpa2PmfSha256 => akm::AKM_PSK_SHA256,
             #[cfg(feature = "wpa3")]
             Self::Wpa3(_) => akm::AKM_SAE,
+            #[cfg(feature = "owe")]
+            Self::Owe => akm::AKM_OWE,
             _ => akm::AKM_PSK,
         }
     }
@@ -185,7 +219,7 @@ impl Mode {
     }
 
     /// Base station WPA IE or RSNE alone, without any PMKID or RSN extension.
-    /// Use [`crate::Association::station_ies`] for the complete on-air elements.
+    /// For OWE, the association request also needs the per-attempt public key.
     #[must_use]
     pub fn station_ie(self) -> &'static [u8] {
         const fn wpa(c: u8) -> [u8; 24] {
@@ -209,6 +243,8 @@ impl Mode {
             Self::Wpa2PmfSha256 => &const { Mode::Wpa2PmfSha256.rsne() },
             #[cfg(feature = "wpa3")]
             Self::Wpa3(_) => &const { Mode::Wpa3(crate::PweMethod::Loop).rsne() },
+            #[cfg(feature = "owe")]
+            Self::Owe => &const { Mode::Owe.rsne() },
         }
     }
 
@@ -224,6 +260,7 @@ impl Mode {
     /// Base station security elements, including the H2E RSNXE when required.
     /// For driver SAE these are the bytes before any firmware PMKID insertion.
     /// [`crate::Association::station_ies`] includes the PMKID when enabled.
+    /// For OWE use `Owe::association_ies` to include the Diffie-Hellman element.
     #[must_use]
     pub fn station_ies(self) -> &'static [u8] {
         #[cfg(feature = "wpa3")]

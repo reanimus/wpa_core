@@ -7,11 +7,17 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, Ref, SplitByteSlice, Unaligned
 
 pub struct BufferReader<B> {
     buffer: Option<B>,
+    #[cfg(feature = "owe")]
+    bytes_read: usize,
 }
 
 impl<B: SplitByteSlice> BufferReader<B> {
     pub fn new(bytes: B) -> Self {
-        BufferReader { buffer: Some(bytes) }
+        BufferReader {
+            buffer: Some(bytes),
+            #[cfg(feature = "owe")]
+            bytes_read: 0,
+        }
     }
 
     pub fn read<T>(&mut self) -> Option<Ref<B, T>>
@@ -21,8 +27,21 @@ impl<B: SplitByteSlice> BufferReader<B> {
         Ref::from_bytes(self.read_bytes(size_of::<T>())?).ok()
     }
 
+    #[cfg(feature = "owe")]
+    pub fn peek<T>(&self) -> Option<Ref<&[u8], T>>
+    where
+        T: Unaligned + Immutable + KnownLayout + FromBytes,
+    {
+        Ref::from_bytes(self.peek_bytes(size_of::<T>())?).ok()
+    }
+
+    #[cfg(feature = "owe")]
+    pub fn read_byte(&mut self) -> Option<u8> {
+        self.read_bytes(1)?.first().copied()
+    }
+
     /// Copy a value from the wire without requiring aligned input.
-    #[cfg(any(feature = "wpa3", test))]
+    #[cfg(any(feature = "wpa3", feature = "owe", test))]
     pub fn read_value<T>(&mut self) -> Option<T>
     where
         T: FromBytes + Immutable + Copy,
@@ -34,10 +53,24 @@ impl<B: SplitByteSlice> BufferReader<B> {
         if self.bytes_remaining() >= len {
             let (head, tail) = self.buffer.take()?.split_at(len).ok()?;
             self.buffer = Some(tail);
+            #[cfg(feature = "owe")]
+            {
+                self.bytes_read += len;
+            }
             Some(head)
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "owe")]
+    pub fn peek_bytes(&self, len: usize) -> Option<&[u8]> {
+        self.buffer.as_ref()?.get(..len)
+    }
+
+    #[cfg(feature = "owe")]
+    pub fn bytes_read(&self) -> usize {
+        self.bytes_read
     }
 
     pub fn bytes_remaining(&self) -> usize {
@@ -81,6 +114,32 @@ mod tests {
 
         let rest = reader.into_remaining();
         assert_eq!(&[6, 7], rest);
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    pub fn peek() {
+        let mut data = [1u8, 2, 3, 4, 5, 6, 7];
+        let mut reader = BufferReader::new(&mut data[..]);
+
+        let foo = reader.peek::<Foo>().expect("expected a Foo (1)");
+        assert_eq!(1, foo.x);
+
+        let foo = reader.peek::<Foo>().expect("expected a Foo (2)");
+        assert_eq!(1, foo.x);
+
+        assert_eq!(0, reader.bytes_read());
+        assert_eq!(7, reader.bytes_remaining());
+
+        reader.read_bytes(5);
+
+        let bytes = reader.peek_bytes(2).expect("expected a slice of 2 bytes");
+        assert_eq!(&[6, 7], bytes);
+
+        assert!(reader.peek_bytes(3).is_none());
+
+        assert_eq!(Some(6), reader.read_byte());
+        assert_eq!(6, reader.bytes_read());
     }
 
     #[test]

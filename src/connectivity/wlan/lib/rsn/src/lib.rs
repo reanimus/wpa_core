@@ -11,6 +11,11 @@ use crate::key::exchange::handshake::fourway;
 use crate::key::pmk::Ssid;
 use crate::rsna::esssa::{Command, EssSa};
 use crate::{Action, Association, Cipher, Disposition, Failure, KeyType, NonceSource, Submission};
+#[cfg(feature = "owe")]
+use crate::{
+    Mode, OweError,
+    rsna::{OwePublicKey, esssa::Ptksa},
+};
 use thiserror::Error;
 use zerocopy::SplitByteSlice;
 
@@ -44,6 +49,40 @@ impl ProtectionInfo {
     }
 }
 
+// Association precedes construction of the portable supplicant. Keep the
+// same OWE callbacks on the pending PTKSA for both initial joins and roams.
+#[cfg(feature = "owe")]
+impl Ptksa {
+    pub fn initiate_owe(
+        &mut self,
+        source: &mut impl NonceSource,
+    ) -> Result<OwePublicKey, OweError> {
+        let Self::Uninitialized { cfg, owe } = self else {
+            return Err(OweError::UnexpectedEvent);
+        };
+        if cfg.mode != Mode::Owe || owe.is_some() {
+            return Err(OweError::UnexpectedEvent);
+        }
+        let mut auth_method = auth::Method::new_owe()?;
+        let public_key = auth_method.initiate_owe(source)?;
+        let auth::Method::Owe(data) = auth_method else {
+            return Err(OweError::UnexpectedEvent);
+        };
+        *owe = Some(data);
+        Ok(public_key)
+    }
+
+    pub fn on_owe_public_key_rx(&mut self, group: u16, public_key: &[u8]) -> Result<(), OweError> {
+        let Self::Uninitialized { owe, .. } = self else {
+            return Err(OweError::UnexpectedEvent);
+        };
+        let mut auth_method = auth::Method::Owe(owe.take().ok_or(OweError::UnexpectedEvent)?);
+        auth_method.on_owe_public_key_rx(group, public_key)?;
+        self.initialize(auth_method.take_pmk().ok_or(OweError::UnexpectedEvent)?);
+        Ok(())
+    }
+}
+
 impl Supplicant {
     /// WPA personal supplicant which supports 4-Way- and Group-Key Handshakes.
     pub fn new_wpa_personal(association: Association) -> Self {
@@ -52,7 +91,7 @@ impl Supplicant {
         Supplicant { esssa, ssid }
     }
 
-    #[cfg(feature = "wpa3")]
+    #[cfg(any(feature = "wpa3", feature = "owe"))]
     pub fn awaiting_pmk(&self) -> bool {
         matches!(self.esssa.ptksa, crate::rsna::esssa::Ptksa::Uninitialized { .. })
     }
@@ -61,6 +100,11 @@ impl Supplicant {
     pub fn on_pmk_available(&mut self, pmk: &[u8; 32], pmkid: &[u8; 16]) -> &[u8] {
         self.esssa.on_pmk_available(auth::driver_pmk(pmk, pmkid));
         self.config().station_ies()
+    }
+
+    #[cfg(feature = "owe")]
+    pub fn on_owe_public_key_rx(&mut self, group: u16, public_key: &[u8]) -> Result<(), OweError> {
+        self.esssa.ptksa.on_owe_public_key_rx(group, public_key)
     }
 
     pub fn config(&self) -> &fourway::Config {
@@ -274,6 +318,63 @@ mod tests {
                 &[][..]
             };
             assert_eq!(&raw_key_data[mode.station_ie().len()..], expected_pmkids);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "owe"))]
+mod owe_tests {
+    use super::*;
+
+    const AP_PUBLIC_KEY: [u8; 32] = [
+        0xa9, 0x8c, 0x47, 0xc5, 0xbd, 0xcf, 0x1d, 0x5e, 0x2c, 0x3c, 0x95, 0x8e, 0x10, 0xf3, 0x71,
+        0x61, 0xc4, 0x61, 0x02, 0x13, 0x22, 0xb2, 0x95, 0xf6, 0xc7, 0x81, 0x1e, 0xf8, 0x14, 0xc6,
+        0x03, 0x17,
+    ];
+
+    fn get_owe_supplicant() -> (Supplicant, OwePublicKey) {
+        let mut association =
+            Association::new_owe([2; 6], [4; 6], b"owe", Mode::Owe.station_ie(), None).unwrap();
+        let public_key = association
+            .ptksa
+            .initiate_owe(&mut |out: &mut [u8; 32]| {
+                out.fill(3);
+                Ok(())
+            })
+            .expect("Failed to initiate OWE");
+        (Supplicant::new_wpa_personal(association), public_key)
+    }
+
+    #[test]
+    fn supplicant_initiate_owe_and_handle_public_key() {
+        let (mut supplicant, OwePublicKey { group_id, key }) = get_owe_supplicant();
+        assert_eq!(group_id, 19);
+        assert_ne!(key, [0; 32]);
+        assert!(supplicant.awaiting_pmk());
+        supplicant
+            .on_owe_public_key_rx(group_id, &AP_PUBLIC_KEY)
+            .expect("Failed to handle OWE public key");
+        assert!(!supplicant.awaiting_pmk());
+        assert!(supplicant.config().pmkid.is_some());
+        assert!(supplicant.pending().is_none());
+        assert_eq!(
+            supplicant.on_owe_public_key_rx(group_id, &AP_PUBLIC_KEY),
+            Err(OweError::UnexpectedEvent)
+        );
+    }
+
+    #[test]
+    fn supplicant_handle_public_key_wrong_key_size() {
+        let mut off_curve = AP_PUBLIC_KEY;
+        off_curve[31] = 0x16;
+        for public_key in [&AP_PUBLIC_KEY[..31], &off_curve[..]] {
+            let (mut supplicant, OwePublicKey { group_id, .. }) = get_owe_supplicant();
+            assert_eq!(
+                supplicant.on_owe_public_key_rx(group_id, public_key),
+                Err(OweError::InvalidPublicKey)
+            );
+            assert!(supplicant.awaiting_pmk());
+            assert!(supplicant.pending().is_none());
         }
     }
 }

@@ -409,7 +409,7 @@ pub fn derive_key_descriptor_version(
         },
         #[cfg(feature = "pmf")]
         akm::PSK_SHA256 => 3,
-        // SAE uses the AKM-defined descriptor version.
+        // SAE and OWE use the AKM-defined descriptor version.
         _ => 0,
     }
 }
@@ -438,6 +438,13 @@ pub(crate) fn create_michael_mic_failure_report(
     .serialize()?;
     let mic = exchange::compute_mic_from_buf(kck, protection, frame.unfinalized_buf())?;
     frame.finalize_with_mic(&mic[..]).map_err(Into::into)
+}
+
+// The association adapter consumes this update before EAPOL can begin.
+#[cfg(feature = "owe")]
+pub(crate) struct OwePublicKey {
+    pub group_id: u16,
+    pub key: [u8; 32],
 }
 
 pub enum SecAssocUpdate {

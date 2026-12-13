@@ -19,7 +19,10 @@ pub struct Association {
 }
 
 impl Association {
-    /// Exact station security elements for the association request and message 2.
+    /// Exact station security elements for EAPOL message 2.
+    ///
+    /// Use these for the association request too, except with OWE. Its
+    /// request also includes the public key from `Owe::association_ies`.
     ///
     /// This includes the PMKID when the driver uses PMKSA caching. If firmware
     /// inserts the PMKID itself, these are the expected bytes after insertion.
@@ -30,12 +33,13 @@ impl Association {
 
     /// Supply unicast addresses, a PSK and complete AP elements including ID and length.
     /// For WPA3, obtain the association from SAE or the driver's PMK callback.
+    /// For Enhanced Open, complete an `Owe` exchange instead.
     /// Use [`Self::station_ies`] for the station's association request.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::InvalidAddress`] for identical, zero or multicast
-    /// addresses. Rejects SAE modes and propagates element errors from [`Mode::validate_ap`].
+    /// addresses. Rejects SAE and OWE and propagates element errors from [`Mode::validate_ap`].
     pub fn new(
         mode: Mode,
         station: [u8; 6],
@@ -48,6 +52,10 @@ impl Association {
         if matches!(mode, Mode::Wpa3(_)) {
             return Err(ConfigError::UnsupportedMode);
         }
+        #[cfg(feature = "owe")]
+        if mode == Mode::Owe {
+            return Err(ConfigError::UnsupportedMode);
+        }
         let cfg = Self::fourway_config(
             SecurityContext { mode, ie: ap_ie, rsnxe },
             station,
@@ -56,7 +64,7 @@ impl Association {
             PmksaCaching::Disabled,
         )?;
         let ssid = pmk.ssid.take();
-        let mut ptksa = Ptksa::Uninitialized { cfg };
+        let mut ptksa = Ptksa::uninitialized(cfg);
         let mut auth_method = auth::Method::Psk(Some(pmk.pmk));
         ptksa.initialize(auth_method.take_pmk().ok_or(ConfigError::UnsupportedMode)?);
         Ok(Self { ptksa, ssid })
@@ -79,7 +87,25 @@ impl Association {
             peer,
             caching,
         )?;
-        Ok(Self { ptksa: Ptksa::Uninitialized { cfg }, ssid: Some(Ssid::new(ssid)?) })
+        Ok(Self { ptksa: Ptksa::uninitialized(cfg), ssid: Some(Ssid::new(ssid)?) })
+    }
+
+    #[cfg(feature = "owe")]
+    pub(crate) fn new_owe(
+        station: [u8; 6],
+        peer: [u8; 6],
+        ssid: &[u8],
+        ap_ie: &[u8],
+        rsnxe: Option<&[u8]>,
+    ) -> Result<Self, ConfigError> {
+        let cfg = Self::fourway_config(
+            SecurityContext { mode: Mode::Owe, ie: ap_ie, rsnxe },
+            station,
+            peer,
+            #[cfg(feature = "wpa3")]
+            PmksaCaching::Disabled,
+        )?;
+        Ok(Self { ptksa: Ptksa::uninitialized(cfg), ssid: Some(Ssid::new(ssid)?) })
     }
 
     fn fourway_config(

@@ -6,6 +6,70 @@
 // Keep the old link intact until the candidate passes all preflight checks.
 use super::{Association, AssociationId, Error, Failure, NonceSource, Phase, Supplicant};
 
+#[cfg(feature = "owe")]
+use crate::{Mode, Owe, OweError, ie};
+
+#[cfg(feature = "owe")]
+pub(crate) fn initiate_owe(
+    association: &mut Association,
+    source: &mut impl NonceSource,
+) -> Result<[u8; 59], OweError> {
+    let public_key = association.ptksa.initiate_owe(source)?;
+    // RFC 8110 section 4.3. The association-only DH element follows the RSNE.
+    let mut ies = [0; 59];
+    ies[..22].copy_from_slice(association.station_ies());
+    ies[22..25].copy_from_slice(&[ie::Id::EXTENSION.0, 35, ie::ExtendedId::DIFFIE_HELLMAN_PARAM.0]);
+    ies[25..27].copy_from_slice(&public_key.group_id.to_le_bytes());
+    ies[27..].copy_from_slice(&public_key.key);
+    Ok(ies)
+}
+
+#[cfg(feature = "owe")]
+pub(crate) fn parse_diffie_hellman_param_from_ies(ies: &[u8]) -> Result<(u16, &[u8]), OweError> {
+    use OweError::InvalidResponse;
+    use ie::{IeSummaryIter, IeType, rsn::rsne};
+
+    // RFC 8110 section 4.3. With no cached PMK, a successful response must
+    // negotiate OWE and carry a fresh public key. Check the entire IE list
+    // for truncation and duplicates, including elements after the key.
+    let mut iter = IeSummaryIter::new(ies);
+    let mut rsne_seen = false;
+    let mut extension_seen = false;
+    let mut dh_param = None;
+    for (ie_type, range) in iter.by_ref() {
+        // The iterator gives body ranges. The RSN parsers expect the
+        // complete basic IE, including its two-byte header.
+        let full_ie = || ies.get(range.start.checked_sub(size_of::<ie::Header>())?..range.end);
+        match ie_type {
+            IeType::DIFFIE_HELLMAN_PARAM if dh_param.is_none() => {
+                let body = ies.get(range).ok_or(InvalidResponse)?;
+                dh_param = Some(ie::parse_diffie_hellman_param(body).ok_or(InvalidResponse)?);
+            }
+            IeType::RSNE if !rsne_seen => {
+                let element = full_ie().ok_or(InvalidResponse)?;
+                let (_, ap_rsne) = rsne::from_owe_response(element).map_err(|_| InvalidResponse)?;
+                if !ap_rsne.is_owe_rsn_compatible() {
+                    return Err(InvalidResponse);
+                }
+                rsne_seen = true;
+            }
+            IeType::RSNXE if !extension_seen => {
+                Mode::Owe.validate_rsnxe(Some(full_ie().ok_or(InvalidResponse)?))?;
+                extension_seen = true;
+            }
+            IeType::RSNE | IeType::RSNXE | IeType::DIFFIE_HELLMAN_PARAM => {
+                return Err(InvalidResponse);
+            }
+            _ => (),
+        }
+    }
+    if !iter.is_complete() || !rsne_seen {
+        return Err(InvalidResponse);
+    }
+    let dh_param = dh_param.ok_or(InvalidResponse)?;
+    Ok((dh_param.group, dh_param.public_key))
+}
+
 impl<R: NonceSource> Supplicant<R> {
     /// Commit to an ordinary roam before requesting reassociation.
     ///
@@ -52,6 +116,61 @@ impl<R: NonceSource> Supplicant<R> {
         self.new_session(target, Phase::Roaming)
     }
 
+    /// Start an OWE roam with a fresh key for the target. Copy
+    /// [`Owe::association_ies`] before moving the target here. Send them
+    /// only on success. Call [`Self::confirm_owe_roam`] with the response.
+    /// Target EAPOL is discarded until the public key is received.
+    ///
+    /// # Errors
+    ///
+    /// Same preflight and recovery rules as [`Self::begin_roam`].
+    #[cfg(feature = "owe")]
+    pub fn begin_owe_roam(
+        &mut self,
+        id: AssociationId,
+        target: Owe,
+        now: u64,
+    ) -> Result<AssociationId, Error> {
+        self.begin_roam(id, target.association, now)
+    }
+
+    /// Report success for [`Self::begin_owe_roam`] with the actual BSSID
+    /// and the complete response IE list. On driver failure cancel the ID.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale or unrelated callbacks. A mismatched BSSID, invalid
+    /// response or timing failure invalidates the session.
+    #[cfg(feature = "owe")]
+    pub fn confirm_owe_roam(
+        &mut self,
+        id: AssociationId,
+        bssid: [u8; 6],
+        ies: &[u8],
+        now: u64,
+    ) -> Result<(), Error> {
+        let s = self.check_id(id)?;
+        if s.phase != Phase::Roaming
+            || s.supplicant.config().mode != Mode::Owe
+            || !s.supplicant.awaiting_pmk()
+        {
+            return Err(Error::StaleEvent);
+        }
+        self.advance(now)?;
+        let s = self.session.as_mut().ok_or(Error::StaleEvent)?;
+        if s.supplicant.config().a_addr != bssid {
+            return self.fail(Failure::UnexpectedBssid);
+        }
+        // As on initial association, get the AP public key before starting EAPOL.
+        let result = parse_diffie_hellman_param_from_ies(ies)
+            .and_then(|(group, key)| s.supplicant.on_owe_public_key_rx(group, key));
+        if let Err(error) = result {
+            return self.fail(Failure::OweHandshake(error));
+        }
+        s.phase = Phase::Authenticating;
+        self.drain_rx()
+    }
+
     /// Start a roam when the driver can report its SAE key only during
     /// reassociation. Use the returned ID for [`Self::on_pmk_available`] before
     /// [`Self::confirm_roam`]. Both events share the normal roam deadline.
@@ -88,7 +207,10 @@ impl<R: NonceSource> Supplicant<R> {
         now: u64,
     ) -> Result<&[u8], Error> {
         let s = self.check_id(id)?;
-        if s.phase != Phase::Roaming || !s.supplicant.awaiting_pmk() {
+        if s.phase != Phase::Roaming
+            || !matches!(s.supplicant.config().mode, crate::Mode::Wpa3(_))
+            || !s.supplicant.awaiting_pmk()
+        {
             return Err(Error::StaleEvent);
         }
         self.advance(now)?;
@@ -104,7 +226,7 @@ impl<R: NonceSource> Supplicant<R> {
     ///
     /// Returns [`Error::StaleEvent`] unless this handoff is pending. A BSSID
     /// mismatch, timing failure or fatal queued frame returns [`Error::Recovery`].
-    /// [`Error::NotReady`] means a driver SAE roam still needs the target key.
+    /// [`Error::NotReady`] means a driver SAE or OWE roam still needs the target key.
     pub fn confirm_roam(
         &mut self,
         id: AssociationId,
@@ -119,7 +241,7 @@ impl<R: NonceSource> Supplicant<R> {
         if s.supplicant.config().a_addr != bssid {
             return self.fail(Failure::UnexpectedBssid);
         }
-        #[cfg(feature = "wpa3")]
+        #[cfg(any(feature = "wpa3", feature = "owe"))]
         if s.supplicant.awaiting_pmk() {
             return Err(Error::NotReady);
         }

@@ -23,7 +23,7 @@ pub const MIC_HOLD_MS: u64 = 60_000;
 pub const RX_CAPACITY: usize = 4;
 
 #[path = "connectivity/wlan/lib/sme/src/client/state/mod.rs"]
-mod state;
+pub(crate) mod state;
 
 /// The platform could not supply a fresh nonce.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct EntropyError;
 /// A platform CSPRNG. Fill the entire nonce with fresh random bytes or fail.
 /// No clock, MAC address or deterministic fallback is used.
 pub trait NonceSource {
-    /// Fill every byte with fresh randomness for an SNonce or SAE secret.
+    /// Fill every byte with fresh randomness for an SNonce, SAE secret or OWE private key.
     ///
     /// # Errors
     ///
@@ -121,6 +121,10 @@ pub enum Failure {
     /// The driver reported reassociation with a different BSSID.
     #[error("reassociated with an unexpected BSSID")]
     UnexpectedBssid,
+    /// An OWE reassociation did not produce a usable key.
+    #[cfg(feature = "owe")]
+    #[error("OWE handshake failed")]
+    OweHandshake(#[source] crate::OweError),
     /// A fresh M1 arrived after pairwise key installation.
     #[error("pairwise rekeying is unsupported")]
     PairwiseRekey,

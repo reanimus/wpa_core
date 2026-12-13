@@ -36,16 +36,31 @@ pub enum MichaelMicFailureOutcome {
 // In this port the PMK is transferred directly into one pairwise
 // exchange. The method owns the established PTK and wipes the PMK at M3.
 pub(crate) enum Ptksa {
-    Uninitialized { cfg: fourway::Config },
-    Initialized { method: Fourway },
+    Uninitialized {
+        cfg: fourway::Config,
+        #[cfg(feature = "owe")]
+        owe: Option<crate::wlan_rsn::auth::OweData>,
+    },
+    Initialized {
+        method: Fourway,
+    },
 }
 
 impl Ptksa {
+    pub fn uninitialized(cfg: fourway::Config) -> Self {
+        Self::Uninitialized {
+            cfg,
+            #[cfg(feature = "owe")]
+            owe: None,
+        }
+    }
+
     pub fn initialize(&mut self, pmk: Pmk) {
-        if let Ptksa::Uninitialized { cfg: method_cfg } = self {
-            #[cfg(feature = "wpa3")]
+        if let Ptksa::Uninitialized { cfg: method_cfg, .. } = self {
+            #[cfg(any(feature = "wpa3", feature = "owe"))]
             {
                 method_cfg.pmkid = pmk.pmkid;
+                #[cfg(feature = "wpa3")]
                 if method_cfg.pmksa_caching_supported
                     && let Some(ref pmkid) = pmk.pmkid
                     && let ProtectionInfo::Rsne { rsne: mut s_rsne, rsnxe } =
@@ -65,7 +80,7 @@ impl Ptksa {
 
     pub fn config(&self) -> &fourway::Config {
         match self {
-            Ptksa::Uninitialized { cfg } => cfg,
+            Ptksa::Uninitialized { cfg, .. } => cfg,
             Ptksa::Initialized { method } => &method.cfg,
         }
     }

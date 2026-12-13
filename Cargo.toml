@@ -6,7 +6,7 @@ resolver = "3"
 name = "wpa_core"
 version = "33.0.0"
 edition = "2024"
-description = "A no_std WPA/WPA2/WPA3-Personal supplicant that follows upstream Fuchsia releases"
+description = "A no_std WPA/WPA2/WPA3-Personal and OWE supplicant that follows upstream Fuchsia releases"
 license = "BSD-2-Clause"
 readme = "README.md"
 include = [
@@ -22,7 +22,8 @@ revision = "08effcaa9f747b896c2a78b44aa2c939e53297c9"
 [features]
 default = []
 pmf = ["dep:aes", "dep:cmac", "dep:sha2"]
-wpa3 = ["pmf", "dep:p256"]
+wpa3 = ["pmf", "dep:p256", "p256/hash2curve"]
+owe = ["pmf", "dep:p256"]
 
 [dependencies]
 aes = { version = "0.9", default-features = false, features = ["zeroize"], optional = true }
@@ -32,7 +33,7 @@ cmac = { version = "0.8", default-features = false, features = ["zeroize"], opti
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 md-5 = { version = "0.11", default-features = false, features = ["zeroize"] }
 nom = { version = "8", default-features = false }
-p256 = { version = "0.14", default-features = false, features = ["hash2curve"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"], optional = true }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 rc4 = { version = "0.2", default-features = false, features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }

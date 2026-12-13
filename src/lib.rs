@@ -1,17 +1,20 @@
-//! A portable WPA/WPA2/WPA3-Personal supplicant that follows upstream Fuchsia releases.
+//! A portable WPA/WPA2/WPA3-Personal and OWE supplicant that follows upstream Fuchsia releases.
 //!
 //! The protocol baseline is [Fuchsia f33](https://fuchsia.googlesource.com/fuchsia/+/08effcaa9f747b896c2a78b44aa2c939e53297c9/src/connectivity/wlan/lib/).
 //! See `UPSTREAM.md` in the crate for the port's adaptations and backports.
 //!
 //! WPA and WPA2 PSK are enabled by default. The experimental `pmf` feature
-//! adds WPA2 with mandatory protected management frames. `wpa3` includes
-//! `pmf` and adds group 19 SAE. For either feature, the driver must implement
-//! management frame protection, BIP-CMAC-128, replay checks and SA Query.
+//! adds WPA2 with mandatory protected management frames. The optional
+//! `wpa3` (SAE) and `owe` (Enhanced Open) features each enable `pmf`.
+//! All three need management frame protection, BIP-CMAC-128, replay checks
+//! and SA Query in the driver. SAE and OWE use group 19.
 //!
 //! Keep a single [`Supplicant`] for the lifetime of the event loop. Use
-//! [`Association::station_ies`] during association, then pass the negotiated parameters
-//! to [`Supplicant::start`]. The caller must check that RX is from the associated
-//! peer and keep EAPOL reachable while the ordinary data path is closed.
+//! [`Association::station_ies`] during PSK or SAE association, or
+//! `Owe::association_ies` for Enhanced Open. After association, pass the
+//! negotiated parameters to [`Supplicant::start`]. The caller must check
+//! that RX is from the associated peer and keep EAPOL reachable while the
+//! ordinary data path is closed.
 //!
 //! Process each pending action once, with a bounded deadline. For example, a
 //! synchronous adapter can use the following loop after a receive or timer event.
@@ -49,7 +52,7 @@
 //! supplied key in a fresh handshake. PSK reuse skips key derivation.
 //! Only driver-managed SAE supports PMKSA caching. 802.11r is unsupported.
 //!
-//! The application selects the target AP. Build an [`Association`] for each
+//! For PSK or SAE, the application selects the target AP. Build an [`Association`] for each
 //! candidate using its own advertised elements and the same network profile.
 //! For example, a WPA2-CCMP profile can use this helper for both APs.
 //!
@@ -141,6 +144,38 @@ If the PMK arrives during a roam, use [`Supplicant::begin_driver_sae_roam`]
 and [`Supplicant::on_pmk_available`] before [`Supplicant::confirm_roam`].
 "#
 )]
+#![cfg_attr(
+    feature = "owe",
+    doc = r"
+# Wi-Fi Enhanced Open
+
+[`Owe`] encrypts the wireless link without authenticating the AP.
+Use a fresh attempt for every connection and keep its private key in
+the attempt until the radio reports success. In this example the driver
+returns the actual BSSID and complete response IE list on success.
+
+```
+use wpa_core::{Association, NonceSource, Owe, OweError};
+
+fn join<'a>(
+    station: [u8; 6], peer: [u8; 6], ssid: &[u8],
+    rsne: &[u8], rsnxe: Option<&[u8]>, rng: &mut impl NonceSource,
+    associate: impl FnOnce(&[u8]) -> Option<([u8; 6], &'a [u8])>,
+) -> Result<Option<Association>, OweError> {
+    let attempt = Owe::new(station, peer, ssid, rsne, rsnxe, rng)?;
+    let Some((bssid, ies)) = associate(attempt.association_ies()) else {
+        return Ok(None);
+    };
+    attempt.on_association_response(bssid, ies).map(Some)
+}
+```
+
+Pass the successful association to [`Supplicant::start`]. For a roam,
+use [`Supplicant::begin_owe_roam`] and [`Supplicant::confirm_owe_roam`].
+[`OweTransition::parse`] can identify a partner BSS during scanning.
+Validate that BSS independently. The core never retries in open mode.
+"
+)]
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -169,6 +204,8 @@ mod driver;
 mod eapol;
 mod ie;
 mod install;
+#[cfg(feature = "owe")]
+mod owe;
 #[cfg(feature = "wpa3")]
 mod sae;
 
@@ -179,11 +216,15 @@ pub use driver::{
     Submission, Supplicant,
 };
 pub use eapol::MAX_EAPOL_LEN;
+#[cfg(feature = "owe")]
+pub use ie::owe_transition::OweTransition;
 pub use ie::{Cipher, ConfigError, Mode};
 pub use install::{GTK_HISTORY_CAPACITY, InstallKey, KeyType};
 pub use key::Pmk;
 #[cfg(feature = "pmf")]
 pub use key::igtk::Igtk;
+#[cfg(feature = "owe")]
+pub use owe::{Owe, OweError};
 #[cfg(feature = "wpa3")]
 pub use sae::{DriverSae, PmksaCaching, Sae, SaeStatus, SaeTimeout, SaeUpdates};
 #[cfg(feature = "wpa3")]

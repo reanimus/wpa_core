@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::ConfigError;
-#[cfg(feature = "wpa3")]
+#[cfg(any(feature = "wpa3", feature = "owe"))]
 use crate::ie::rsn::pmkid::Pmkid;
 use crate::wlan_rsn::psk::{self, Psk};
 use zeroize::Zeroizing;
@@ -34,11 +34,11 @@ impl Ssid {
 /// The caller controls its lifetime. The supplicant has no global key cache.
 pub struct Pmk {
     #[cfg_attr(
-        feature = "wpa3",
+        any(feature = "wpa3", feature = "owe"),
         expect(clippy::struct_field_names, reason = "preserve f33 Pmk and PMKID field names")
     )]
     pub(crate) pmk: Psk,
-    #[cfg(feature = "wpa3")]
+    #[cfg(any(feature = "wpa3", feature = "owe"))]
     pub(crate) pmkid: Option<Pmkid>,
     pub(crate) ssid: Option<Ssid>,
 }
@@ -51,15 +51,15 @@ impl Pmk {
         Self::from_pmk(Zeroizing::new(key))
     }
 
-    #[cfg(feature = "wpa3")]
-    pub(crate) fn from_sae(pmk: Psk, pmkid: Pmkid) -> Self {
+    #[cfg(any(feature = "wpa3", feature = "owe"))]
+    pub(crate) fn with_pmkid(pmk: Psk, pmkid: Pmkid) -> Self {
         Self { pmk, pmkid: Some(pmkid), ssid: None }
     }
 
     pub(crate) fn from_pmk(pmk: Psk) -> Self {
         Self {
             pmk,
-            #[cfg(feature = "wpa3")]
+            #[cfg(any(feature = "wpa3", feature = "owe"))]
             pmkid: None,
             ssid: None,
         }

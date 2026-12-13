@@ -75,6 +75,13 @@ impl RsnCapabilities {
             && !self.contains_unsupported_capability()
     }
 
+    #[cfg(feature = "owe")]
+    pub fn is_owe_compatible(&self) -> bool {
+        self.mgmt_frame_protection_cap()
+            && self.mgmt_frame_protection_req()
+            && !self.contains_unsupported_capability()
+    }
+
     // Joint multiband, PeerKey, required SPP A-MSDU, PBAC and extended key ID.
     fn contains_unsupported_capability(&self) -> bool {
         self.no_pairwise() || self.ssp_amsdu_req() || self.0 & 0x3300 != 0
@@ -93,6 +100,40 @@ impl Rsne {
             pmkids: ArrayVec::new(),
             group_mgmt_cipher_suite: None,
         }
+    }
+
+    #[cfg(all(test, feature = "owe"))]
+    pub fn common_owe_rsne() -> Self {
+        Rsne {
+            group_mgmt_cipher_suite: Some(cipher::CIPHER_BIP_CMAC_128),
+            ..Self::for_station(Mode::Owe)
+        }
+    }
+
+    #[cfg(feature = "owe")]
+    pub fn derive_owe_s_rsne(&self) -> Result<Rsne, ConfigError> {
+        if !self.is_owe_rsn_compatible() {
+            return Err(ConfigError::UnsupportedMode);
+        }
+        // The portable profile selects CCMP-128 and advertises only MFPC and MFPR.
+        Ok(Self::for_station(Mode::Owe))
+    }
+
+    #[cfg(feature = "owe")]
+    pub fn is_owe_rsn_compatible(&self) -> bool {
+        let group_data_supported = self.group_data_cipher_suite == cipher::CIPHER_CCMP_128;
+        let pairwise_supported = self.pairwise_cipher_suites.contains(&cipher::CIPHER_CCMP_128);
+        let akm_supported = self.akm_suites.contains(&akm::AKM_OWE);
+        let caps_supported =
+            self.rsn_capabilities.as_ref().is_some_and(RsnCapabilities::is_owe_compatible);
+        // MFP is mandatory for OWE. An omitted group management suite means BIP-CMAC-128.
+        let features_supported =
+            self.group_mgmt_cipher_suite.is_none_or(|c| c == cipher::CIPHER_BIP_CMAC_128);
+        group_data_supported
+            && pairwise_supported
+            && akm_supported
+            && caps_supported
+            && features_supported
     }
 
     // The selected group cipher and AKM were checked while parsing the AP's RSNE.
@@ -247,6 +288,17 @@ fn cipher(input: &[u8]) -> IResult<&[u8], cipher::Cipher> {
 /// The caller checks the outer IE length. Require the selected suites
 /// as each field is parsed, before considering any subsequent fields.
 pub fn from_bytes(input: &[u8], mode: Mode) -> IResult<&[u8], Rsne> {
+    parse_rsne(input, mode, false)
+}
+
+// RFC 8110 section 4.5. With no PMKID in our request, ignore any PMKIDs
+// in the response. Still validate their framing and require a fresh DH key.
+#[cfg(feature = "owe")]
+pub fn from_owe_response(input: &[u8]) -> IResult<&[u8], Rsne> {
+    parse_rsne(input, Mode::Owe, true)
+}
+
+fn parse_rsne(input: &[u8], mode: Mode, ignore_pmkids: bool) -> IResult<&[u8], Rsne> {
     let selected = mode.selected_cipher();
     map(
         terminated(
@@ -266,9 +318,11 @@ pub fn from_bytes(input: &[u8], mode: Mode) -> IResult<&[u8], Rsne> {
                         caps.is_wpa2_compatible()
                     }
                 })),
-                // This parser handles AP advertisements. A driver PMKID
-                // belongs only in the station request and message 2.
-                if_remaining!(verify(le_u16, |&count| count == 0)),
+                // AP advertisements cannot carry a list of PMKIDs.
+                if_remaining!(nom::combinator::flat_map(
+                    verify(le_u16, |&count| count == 0 || ignore_pmkids),
+                    |count| nom::bytes::complete::take(usize::from(count) * 16),
+                )),
                 if_remaining!(cipher),
             ),
             eof,
@@ -281,7 +335,7 @@ pub fn from_bytes(input: &[u8], mode: Mode) -> IResult<&[u8], Rsne> {
             pairwise_list,
             akm_list,
             rsn_capabilities,
-            _pmkid_count,
+            _pmkids,
             group_mgmt_cipher_suite,
         )| Rsne {
             version,
@@ -389,6 +443,67 @@ mod tests {
         let mut a_rsne = Rsne::wpa2_rsne();
         a_rsne.akm_suites = [akm::Akm::new_dot11(1)].into_iter().collect();
         assert!(!s_rsne.is_valid_subset_of(&a_rsne).expect("expect Ok result"));
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn test_compatible_owe_rsne() {
+        let rsne = Rsne::common_owe_rsne();
+        assert!(rsne.is_owe_rsn_compatible());
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn test_incompatible_owe_rsne_no_mfp() {
+        let mut rsne = Rsne::common_owe_rsne();
+        for caps in [None, Some(0), Some(0x40), Some(0x80)] {
+            rsne.rsn_capabilities = caps.map(RsnCapabilities);
+            assert!(!rsne.is_owe_rsn_compatible());
+        }
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn test_derive_owe_s_rsne() {
+        let mut a_rsne = Rsne::common_owe_rsne();
+        let expected_rsne_bytes =
+            [48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 18, 192, 0];
+        for additional_cipher in [None, Some(9)] {
+            if let Some(suite_type) = additional_cipher {
+                a_rsne.pairwise_cipher_suites.push(cipher::Cipher::new_dot11(suite_type));
+            }
+            let s_rsne = a_rsne.derive_owe_s_rsne().expect("could not derive OWE Supplicant RSNE");
+            assert_eq!(s_rsne, from_bytes(&expected_rsne_bytes, Mode::Owe).unwrap().1);
+            assert_eq!(Mode::Owe.station_ie(), expected_rsne_bytes);
+        }
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn test_derive_owe_s_rsne_wrong_group_data_cipher() {
+        let mut a_rsne = Rsne::common_owe_rsne();
+        for suite_type in [cipher::TKIP, 9] {
+            a_rsne.group_data_cipher_suite = cipher::Cipher::new_dot11(suite_type);
+            a_rsne.derive_owe_s_rsne().expect_err("expect failure");
+        }
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn test_derive_owe_s_rsne_wrong_pairwise_data_cipher() {
+        let mut a_rsne = Rsne::common_owe_rsne();
+        for suite_type in [cipher::TKIP, 8, 9, 10] {
+            a_rsne.pairwise_cipher_suites[0] = cipher::Cipher::new_dot11(suite_type);
+            a_rsne.derive_owe_s_rsne().expect_err("expect failure");
+        }
+    }
+
+    #[cfg(feature = "owe")]
+    #[test]
+    fn test_derive_owe_s_rsne_wrong_akm() {
+        let mut a_rsne = Rsne::common_owe_rsne();
+        a_rsne.akm_suites[0] = akm::Akm::new_dot11(akm::SAE);
+        a_rsne.derive_owe_s_rsne().expect_err("expect failure");
     }
 
     #[test]

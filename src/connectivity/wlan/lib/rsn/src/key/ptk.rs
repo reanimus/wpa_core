@@ -51,8 +51,10 @@ impl Ptk {
         match akm.suite_type {
             akm::PSK => prf::prf(pmk, "Pairwise key expansion", &data[..], prf_bits, &mut ptk[..])?,
             #[cfg(feature = "pmf")]
-            akm::PSK_SHA256 | akm::SAE if cipher == crate::ie::rsn::cipher::CIPHER_CCMP_128 => {
-                // IEEE 802.11-2024, 9.4.2.23.3, Table 9-190. SAE and PSK-SHA256.
+            akm::PSK_SHA256 | akm::SAE | akm::OWE
+                if cipher == crate::ie::rsn::cipher::CIPHER_CCMP_128 =>
+            {
+                // IEEE 802.11-2024, 9.4.2.23.3, Table 9-190. SAE, OWE and PSK-SHA256.
                 crate::wlan_fcg_crypto::hmac_utils::kdf_hash_length(
                     pmk,
                     "Pairwise key expansion",

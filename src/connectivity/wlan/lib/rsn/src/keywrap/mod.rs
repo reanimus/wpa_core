@@ -37,6 +37,8 @@ pub fn keywrap_algorithm(
         3 if *akm == akm::AKM_PSK_SHA256 => Some(&NistAes),
         #[cfg(feature = "wpa3")]
         0 if *akm == akm::AKM_SAE => Some(&NistAes),
+        #[cfg(feature = "owe")]
+        0 if *akm == akm::AKM_OWE => Some(&NistAes),
         _ => None,
     }
 }

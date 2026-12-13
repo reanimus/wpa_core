@@ -42,6 +42,8 @@ pub fn prefix(mode: Mode) -> &'static str {
         Mode::Wpa3(wpa_core::PweMethod::Loop) => "sae",
         #[cfg(feature = "wpa3")]
         Mode::Wpa3(wpa_core::PweMethod::Direct) => "h2e",
+        #[cfg(feature = "owe")]
+        Mode::Owe => "owe",
     }
 }
 

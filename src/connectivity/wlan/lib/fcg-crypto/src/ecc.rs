@@ -3,31 +3,37 @@
 // found in the LICENSE file.
 
 use super::fcg::FiniteCyclicGroup;
-use super::hmac_utils::{finish, hkdf_expand, hkdf_extract, hmac_sha256, kdf_hash_length};
-use super::sae::{AuthError, MacAddr, PweMethod, SaeParameters};
-use hmac::Mac as _;
-use p256::elliptic_curve::{
-    array::Array,
-    consts::U48,
-    group::Group as _,
-    ops::{Reduce, ReduceNonZero},
-    point::{AffineCoordinates, DecompressPoint},
-};
-use p256::hash2curve::MapToCurve;
-use p256::{AffinePoint, FieldBytes, NistP256, ProjectivePoint, Scalar};
-use subtle::{Choice, ConditionallySelectable};
+use p256::elliptic_curve::point::{AffineCoordinates, DecompressPoint};
+use p256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar};
+use subtle::Choice;
 use zeroize::{Zeroize, Zeroizing};
+#[cfg(feature = "wpa3")]
+use {
+    super::hmac_utils::{finish, hkdf_expand, hkdf_extract, hmac_sha256, kdf_hash_length},
+    super::sae::{AuthError, MacAddr, PweMethod, SaeParameters},
+    hmac::Mac as _,
+    p256::elliptic_curve::group::Group as _,
+    p256::elliptic_curve::{
+        array::Array,
+        consts::U48,
+        ops::{Reduce, ReduceNonZero},
+    },
+    p256::{NistP256, hash2curve::MapToCurve},
+    subtle::ConditionallySelectable,
+};
 
-/// An elliptic curve group to be used as the finite cyclic group for SAE.
+/// An elliptic curve group to be used as the finite cyclic group for SAE and OWE.
 /// IEEE 802.11 group 19 uses NIST P-256 and SHA-256.
 pub struct Group;
 
+#[cfg(feature = "wpa3")]
 const PRIME: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
 /// Concatenates two MAC addresses in canonical order (largest one first)
+#[cfg(feature = "wpa3")]
 fn concat_mac_addrs(sta_a_mac: &MacAddr, sta_b_mac: &MacAddr) -> [u8; 12] {
     let mut result = [0; 12];
     result[..6].copy_from_slice(sta_a_mac.max(sta_b_mac));
@@ -41,8 +47,10 @@ fn concat_mac_addrs(sta_a_mac: &MacAddr, sta_b_mac: &MacAddr) -> [u8; 12] {
 // are (p + 1) / 2 quadratic residues. This means that for large p, there's a ~50% chance of
 // finding a residue on each PWE iteration, so the probability of exceeding our number of iters is
 // (1/2)^MIN_PWE_ITER. Run exactly this many rounds for every password.
+#[cfg(feature = "wpa3")]
 const MIN_PWE_ITER: u8 = 50;
 
+#[cfg(feature = "wpa3")]
 impl Group {
     // IEEE Std 802.11-2020 12.4.4.2.2
     fn generate_pwe_loop(
@@ -93,7 +101,7 @@ impl Group {
         // SAE has its own two HKDF labels. Only the simplified SWU map
         // and field reduction are shared with hash-to-curve.
         let map = |info| {
-            let uniform = hkdf_expand(&pwd_seed[..], info);
+            let uniform = hkdf_expand::<48>(&pwd_seed[..], info);
             let u = <NistP256 as MapToCurve>::FieldElement::reduce(
                 Array::<u8, U48>::cast_from_core(&uniform),
             );
@@ -129,6 +137,7 @@ impl FiniteCyclicGroup for Group {
         19
     }
 
+    #[cfg(feature = "wpa3")]
     fn generate_pwe(
         &self,
         params: &SaeParameters<'_>,
@@ -143,12 +152,19 @@ impl FiniteCyclicGroup for Group {
         element * scalar
     }
 
+    #[cfg(feature = "wpa3")]
     fn elem_op(&self, element1: &Self::Element, element2: &Self::Element) -> Self::Element {
         element1 + element2
     }
 
+    #[cfg(feature = "wpa3")]
     fn inverse_op(&self, element: Self::Element) -> Self::Element {
         -element
+    }
+
+    #[cfg(feature = "owe")]
+    fn generator(&self) -> Self::Element {
+        ProjectivePoint::GENERATOR
     }
 
     fn map_to_secret_value(&self, element: &Self::Element) -> Option<Zeroizing<[u8; 32]>> {
@@ -165,6 +181,7 @@ impl FiniteCyclicGroup for Group {
     }
 
     // IEEE Std 802.11-2016 12.4.7.2.4
+    #[cfg(feature = "wpa3")]
     fn element_to_octets(&self, element: &Self::Element) -> [u8; 64] {
         let point = element.to_affine();
         let mut res = [0; 64];
@@ -173,6 +190,12 @@ impl FiniteCyclicGroup for Group {
         res
     }
 
+    #[cfg(feature = "owe")]
+    fn element_to_octets_compact(&self, element: &Self::Element) -> [u8; 32] {
+        element.to_affine().x().into()
+    }
+
+    #[cfg(feature = "wpa3")]
     fn element_from_octets(&self, octets: &[u8]) -> Option<Self::Element> {
         let (x, y) = octets.split_at_checked(32)?;
         // Both coordinates must be canonical and on the curve. There is
@@ -181,9 +204,17 @@ impl FiniteCyclicGroup for Group {
             .into_option()
             .map(Into::into)
     }
+
+    #[cfg(feature = "owe")]
+    fn element_from_octets_compact(&self, octets: &[u8]) -> Option<Self::Element> {
+        // RFC 6090 section 4.2. Both possible signs give the same shared x.
+        // Decompression rejects out-of-field values and points off the curve.
+        let x = FieldBytes::cast_from_core(octets.try_into().ok()?);
+        AffinePoint::decompress(x, Choice::from(0)).into_option().map(Into::into)
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wpa3"))]
 mod tests {
     use super::*;
 
