@@ -9,6 +9,7 @@ edition = "2024"
 description = "A no_std WPA/WPA2/WPA3-Personal and OWE supplicant that follows upstream Fuchsia releases"
 license = "BSD-2-Clause"
 readme = "README.md"
+repository = "https://github.com/reanimus/wpa_core"
 include = [
     "/src/**", "/tests/**", "/tools/vectors.py", "/tools/check_upstream.py",
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/INTEGRATION.md",
@@ -18,6 +19,9 @@ include = [
 [package.metadata.fuchsia]
 release = "f33"
 revision = "08effcaa9f747b896c2a78b44aa2c939e53297c9"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

@@ -178,6 +178,7 @@ Validate that BSS independently. The core never retries in open mode.
 )]
 #![no_std]
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
 
