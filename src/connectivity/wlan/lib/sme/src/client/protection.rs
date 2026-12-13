@@ -5,8 +5,11 @@
 use crate::ie::rsn::rsne::{self, Rsne};
 use crate::ie::wpa::{self, WpaIe};
 use crate::ie::{RSNXE, VENDOR, WPA_TYPE};
+use crate::key::exchange::handshake::fourway;
+use crate::key::pmk::Ssid;
 use crate::organization::Oui;
 use crate::rsna::NegotiatedProtection;
+use crate::rsna::esssa::Ptksa;
 use crate::wlan_rsn::ProtectionInfo;
 use crate::{ConfigError, Mode, Pmk};
 use ConfigError::{InvalidRsnxe, MalformedIe, UnsupportedMode};
@@ -20,7 +23,7 @@ fn ie_error(error: nom::Err<nom::error::Error<&[u8]>>) -> ConfigError {
     }
 }
 
-/// Context for authentication. The caller has selected the PSK mode and
+/// Context for authentication. The caller has selected the mode and
 /// supplies the complete security elements from the target BSS.
 pub(crate) struct SecurityContext<'a> {
     pub mode: Mode,
@@ -45,18 +48,58 @@ impl SecurityContext<'_> {
         Ok((a_wpa_ie, s_wpa_ie))
     }
 
-    /// Gets the authenticator and supplicant RSNEs for WPA2 Personal from the associated BSS.
+    /// Gets the authenticator and supplicant RSNEs for Personal modes from the associated BSS.
     fn authenticator_supplicant_rsne(&self) -> Result<(Rsne, Rsne), ConfigError> {
-        let (_, a_rsne) =
-            rsne::from_bytes(self.ie, self.mode.selected_cipher()).map_err(ie_error)?;
+        let (_, a_rsne) = rsne::from_bytes(self.ie, self.mode).map_err(ie_error)?;
         if let Some(mgmt) = a_rsne.group_mgmt_cipher_suite
             && (mgmt.oui != Oui::DOT11
                 || !a_rsne.rsn_capabilities.is_some_and(|caps| caps.mgmt_frame_protection_cap()))
         {
             return Err(MalformedIe);
         }
-        let s_rsne = a_rsne.derive_wpa2_s_rsne();
+        #[cfg(feature = "pmf")]
+        if self.mode.requires_pmf()
+            && (a_rsne.rsn_capabilities.is_none()
+                || a_rsne
+                    .group_mgmt_cipher_suite
+                    .is_some_and(|c| c != crate::ie::rsn::cipher::CIPHER_BIP_CMAC_128))
+        {
+            return Err(UnsupportedMode);
+        }
+        #[cfg(feature = "wpa3")]
+        if let Mode::Wpa3(method) = self.mode
+            && method != crate::PweMethod::from_rsnxe(self.rsnxe)
+        {
+            return Err(UnsupportedMode);
+        }
+        let s_rsne = a_rsne.derive_s_rsne(self.mode)?;
         Ok((a_rsne, s_rsne))
+    }
+
+    pub(crate) fn prepare(
+        self,
+        station: [u8; 6],
+        ap: [u8; 6],
+        #[cfg(feature = "wpa3")] pmksa_caching_supported: bool,
+    ) -> Result<fourway::Config, ConfigError> {
+        if station == ap || [station, ap].iter().any(|a| *a == [0; 6] || a[0] & 1 != 0) {
+            return Err(ConfigError::InvalidAddress);
+        }
+        let negotiated_protection = self.negotiate()?;
+        let mut protection = ProtectionInfo { ie: [0; 257], xe: [0; 18] };
+        protection.ie[..self.ie.len()].copy_from_slice(self.ie);
+        if let Some(xe) = self.rsnxe {
+            protection.xe[..xe.len()].copy_from_slice(xe);
+        }
+        Ok(fourway::Config::new(
+            station,
+            self.mode,
+            ap,
+            protection,
+            negotiated_protection,
+            #[cfg(feature = "wpa3")]
+            pmksa_caching_supported,
+        ))
     }
 
     pub fn negotiate(&self) -> Result<NegotiatedProtection, ConfigError> {
@@ -80,7 +123,7 @@ impl SecurityContext<'_> {
                 let (_, s_wpa_ie) = self.authenticator_supplicant_ie(body)?;
                 NegotiatedProtection::from_legacy_wpa(&s_wpa_ie)
             }
-            (Mode::Wpa2(_), rsne::ID) => {
+            (mode, rsne::ID) if !mode.legacy() => {
                 let (_, s_rsne) = self.authenticator_supplicant_rsne()?;
                 NegotiatedProtection::from_rsne(&s_rsne)
             }
@@ -91,40 +134,50 @@ impl SecurityContext<'_> {
 
 /// Validated, owned inputs for a single association.
 pub struct Association {
-    pub(crate) mode: Mode,
-    pub(crate) station: [u8; 6],
-    pub(crate) ap: [u8; 6],
-    pub(crate) pmk: Pmk,
-    pub(crate) protection: ProtectionInfo,
-    pub(crate) negotiated_protection: NegotiatedProtection,
+    pub(crate) ptksa: Ptksa,
+    pub(crate) ssid: Option<Ssid>,
 }
 
 impl Association {
-    /// Supply unicast addresses and the complete AP elements including ID and length.
-    /// Use [`Mode::station_ie`] for the station's association request.
+    /// Exact station security elements for the association request and message 2.
+    ///
+    /// This includes the PMKID when the driver uses PMKSA caching. If firmware
+    /// inserts the PMKID itself, these are the expected bytes after insertion.
+    #[must_use]
+    pub fn station_ies(&self) -> &[u8] {
+        self.ptksa.config().station_ies()
+    }
+
+    /// Supply unicast addresses, a PSK and complete AP elements including ID and length.
+    /// For WPA3, obtain the association from SAE or the driver's PMK callback.
+    /// Use [`Self::station_ies`] for the station's association request.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::InvalidAddress`] for identical, zero or multicast
-    /// addresses. Propagates element errors from [`Mode::validate_ap`].
+    /// addresses. Rejects SAE modes and propagates element errors from [`Mode::validate_ap`].
     pub fn new(
         mode: Mode,
         station: [u8; 6],
         ap: [u8; 6],
-        pmk: Pmk,
+        mut pmk: Pmk,
         ap_ie: &[u8],
         rsnxe: Option<&[u8]>,
     ) -> Result<Self, ConfigError> {
-        if station == ap || [station, ap].iter().any(|a| *a == [0; 6] || a[0] & 1 != 0) {
-            return Err(ConfigError::InvalidAddress);
+        #[cfg(feature = "wpa3")]
+        if matches!(mode, Mode::Wpa3(_)) {
+            return Err(UnsupportedMode);
         }
-        let negotiated_protection = SecurityContext { mode, ie: ap_ie, rsnxe }.negotiate()?;
-        let mut protection = ProtectionInfo { ie: [0; 257], xe: [0; 18] };
-        protection.ie[..ap_ie.len()].copy_from_slice(ap_ie);
-        if let Some(xe) = rsnxe {
-            protection.xe[..xe.len()].copy_from_slice(xe);
-        }
-        Ok(Self { mode, station, ap, pmk, protection, negotiated_protection })
+        let cfg = SecurityContext { mode, ie: ap_ie, rsnxe }.prepare(
+            station,
+            ap,
+            #[cfg(feature = "wpa3")]
+            false,
+        )?;
+        let ssid = pmk.ssid.take();
+        let mut ptksa = Ptksa::Uninitialized { cfg };
+        ptksa.initialize(pmk);
+        Ok(Self { ptksa, ssid })
     }
 }
 
@@ -162,8 +215,7 @@ mod tests {
             let ctx = SecurityContext { mode, ie: &ie, rsnxe: None };
             let (ap, station) = ctx.authenticator_supplicant_rsne().unwrap();
             assert_eq!(ap.rsn_capabilities, Some(rsne::RsnCapabilities(0x4080)));
-            let (_, expected) =
-                rsne::from_bytes(mode.station_ie(), mode.selected_cipher()).unwrap();
+            let (_, expected) = rsne::from_bytes(mode.station_ie(), mode).unwrap();
             assert_eq!(station, expected);
         }
     }

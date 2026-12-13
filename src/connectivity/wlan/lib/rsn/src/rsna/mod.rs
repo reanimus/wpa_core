@@ -7,9 +7,11 @@ pub mod esssa;
 use crate::ConfigError;
 use crate::buffer_writer::BufferWriter;
 use crate::eapol;
-use crate::ie::rsn::akm::Akm;
+use crate::ie::rsn::akm::{self, Akm};
 use crate::ie::rsn::cipher::{CCMP_128, Cipher, TKIP};
 use crate::ie::rsn::rsne::Rsne;
+#[cfg(feature = "pmf")]
+use crate::ie::rsn::{cipher::CIPHER_BIP_CMAC_128, rsne::RsnCapabilities};
 use crate::ie::wpa::WpaIe;
 use crate::key::exchange::Key;
 use crate::wlan_rsn::integrity::{self, integrity_algorithm};
@@ -25,13 +27,27 @@ pub enum ProtectionType {
     Rsne,
 }
 
+#[cfg(feature = "pmf")]
+#[derive(Debug)]
+pub enum IgtkSupport {
+    Unsupported,
+    Capable,
+    Required,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NegotiatedProtection {
     pub group_data: Cipher,
     pub pairwise: Cipher,
+    #[cfg(feature = "pmf")]
+    pub group_mgmt: Option<Cipher>,
     pub akm: Akm,
     pub mic_size: u16,
     pub protection_type: ProtectionType,
+    // Some networks carry RSN capabilities.
+    // To construct a valid RSNE, these capabilities must be tracked.
+    #[cfg(feature = "pmf")]
+    caps: Option<RsnCapabilities>,
 }
 
 impl NegotiatedProtection {
@@ -77,6 +93,10 @@ impl NegotiatedProtection {
         Ok(Self {
             group_data: rsne.group_data_cipher_suite,
             pairwise: *pairwise,
+            #[cfg(feature = "pmf")]
+            group_mgmt: rsne.group_mgmt_cipher_suite,
+            #[cfg(feature = "pmf")]
+            caps: rsne.rsn_capabilities,
             akm: *akm,
             mic_size,
             protection_type: ProtectionType::Rsne,
@@ -96,10 +116,36 @@ impl NegotiatedProtection {
         Ok(Self {
             group_data,
             pairwise,
+            #[cfg(feature = "pmf")]
+            group_mgmt: None,
+            #[cfg(feature = "pmf")]
+            caps: None,
             akm,
             mic_size,
             protection_type: ProtectionType::LegacyWpa1,
         })
+    }
+
+    #[cfg(feature = "pmf")]
+    pub fn igtk_support(&self) -> IgtkSupport {
+        match &self.caps {
+            Some(caps) => {
+                if caps.mgmt_frame_protection_req() {
+                    IgtkSupport::Required
+                } else if caps.mgmt_frame_protection_cap() {
+                    IgtkSupport::Capable
+                } else {
+                    IgtkSupport::Unsupported
+                }
+            }
+            None => IgtkSupport::Unsupported,
+        }
+    }
+
+    #[cfg(feature = "pmf")]
+    pub fn group_mgmt_cipher(&self) -> Cipher {
+        // IEEE Std. 802.11-2016 9.4.2.25.2: BIP_CMAC_128 is the default if not specified.
+        self.group_mgmt.unwrap_or(CIPHER_BIP_CMAC_128)
     }
 }
 
@@ -191,7 +237,6 @@ impl<B: SplitByteSlice> Dot11VerifiedKeyFrame<B> {
             ),
             "unsupported EAPOL protocol version"
         );
-        rsn_ensure!(frame.has_exact_body_len(), Error::InvalidKeyDataLength);
         let info = frame.key_frame_fields.key_info();
         rsn_ensure!(
             frame.key_frame_fields.reserved_is_zero() && info.0 & 0xc000 == 0,
@@ -323,14 +368,20 @@ pub fn derive_key_descriptor_version(
         return 0;
     }
 
-    match key_descriptor_type {
-        eapol::KeyDescriptor::IEEE802DOT11 | eapol::KeyDescriptor::LEGACY_WPA1 => {
-            match pairwise.suite_type {
-                TKIP => 1,
-                CCMP_128 => 2,
-                _ => 0,
+    match akm.suite_type {
+        akm::PSK => match key_descriptor_type {
+            eapol::KeyDescriptor::IEEE802DOT11 | eapol::KeyDescriptor::LEGACY_WPA1 => {
+                match pairwise.suite_type {
+                    TKIP => 1,
+                    CCMP_128 => 2,
+                    _ => 0,
+                }
             }
-        }
+            _ => 0,
+        },
+        #[cfg(feature = "pmf")]
+        akm::PSK_SHA256 => 3,
+        // SAE uses the AKM-defined descriptor version.
         _ => 0,
     }
 }
@@ -345,8 +396,9 @@ pub enum SecAssocUpdate {
     Key(Key),
 }
 
-// At most M4, the pairwise key and a group key per input.
-pub type UpdateSink = ArrayVec<SecAssocUpdate, 3>;
+// At most M4, PTK, GTK and (when negotiated) IGTK per input.
+pub const MAX_UPDATES: usize = if cfg!(feature = "pmf") { 4 } else { 3 };
+pub type UpdateSink = ArrayVec<SecAssocUpdate, MAX_UPDATES>;
 
 #[cfg(test)]
 mod tests {
@@ -357,7 +409,7 @@ mod tests {
     #[test]
     fn test_negotiated_protection_from_rsne() {
         let mode = Mode::Wpa2(crate::Cipher::Ccmp128);
-        let (_, mut rsne) = rsne::from_bytes(mode.station_ie(), CIPHER_CCMP_128).unwrap();
+        let (_, mut rsne) = rsne::from_bytes(mode.station_ie(), mode).unwrap();
         let protection =
             NegotiatedProtection::from_rsne(&rsne).expect("could not create negotiated RSNE");
         assert_eq!(protection.pairwise, CIPHER_CCMP_128);

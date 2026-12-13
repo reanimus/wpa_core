@@ -3,12 +3,15 @@
 // found in the LICENSE file.
 
 use crate::eapol;
+#[cfg(feature = "wpa3")]
+use crate::ie::rsn::rsne::Rsne;
 use crate::key::Tk;
-use crate::key::exchange::handshake::fourway::{Fourway, FourwayHandshakeFrame};
+use crate::key::exchange::handshake::fourway::{self, Fourway, FourwayHandshakeFrame};
 use crate::key::exchange::handshake::group_key::{self, GroupKeyHandshakeFrame};
 use crate::key::exchange::{Key, compute_mic_from_buf};
 use crate::key::gtk::GtkIdentity;
-use crate::rsna::{Dot11VerifiedKeyFrame, SecAssocUpdate, UpdateSink};
+use crate::key::pmk::Pmk;
+use crate::rsna::{Dot11VerifiedKeyFrame, MAX_UPDATES, SecAssocUpdate, UpdateSink};
 use crate::wlan_rsn::Error;
 use crate::{Failure, GTK_HISTORY_CAPACITY, InstallKey, KeyType, NonceSource, Submission};
 use arrayvec::ArrayVec;
@@ -16,47 +19,91 @@ use zerocopy::SplitByteSlice;
 
 const MAX_KEY_FRAME_RETRIES: u32 = 3;
 
+// In this port the PMK is transferred directly into one pairwise
+// exchange. The method owns the established PTK and wipes the PMK at M3.
+pub(crate) enum Ptksa {
+    Uninitialized { cfg: fourway::Config },
+    Initialized { method: Fourway },
+}
+
+impl Ptksa {
+    pub fn initialize(&mut self, pmk: Pmk) {
+        if let Ptksa::Uninitialized { cfg: method_cfg } = self {
+            #[cfg(feature = "wpa3")]
+            {
+                method_cfg.pmkid = pmk.pmkid;
+                if method_cfg.pmksa_caching_supported
+                    && let Some(ref pmkid) = pmk.pmkid
+                {
+                    let mut s_rsne = Rsne::for_station(method_cfg.s_protection);
+                    s_rsne.pmkids = [*pmkid].into();
+                    method_cfg.cached_ies = Some(s_rsne.into_bytes(method_cfg.s_protection));
+                }
+            }
+            *self = Ptksa::Initialized { method: Fourway::new(method_cfg.clone(), pmk.pmk) };
+        }
+    }
+
+    pub fn config(&self) -> &fourway::Config {
+        match self {
+            Ptksa::Uninitialized { cfg } => cfg,
+            Ptksa::Initialized { method } => &method.cfg,
+        }
+    }
+}
+
 pub enum Command {
     Tx(eapol::KeyFrameBuf),
     Key(InstallKey),
+    // Borrow the IGTK straight from its non-evicting history.
+    #[cfg(feature = "pmf")]
+    Igtk(usize),
 }
 
-// The application supplies the PMK, so the pairwise exchange can start
-// immediately. A group exchange borrows its KCK and KEK from that exchange.
+// A group exchange borrows the KCK and KEK from the pairwise exchange.
 pub(crate) struct EssSa {
     // The last authenticated counter, including zero.
     key_replay_counter: Option<u64>,
     // A retry counter and key frame to resend if a timeout is received while waiting for a response.
     last_key_frame_buf: Option<(u32, eapol::KeyFrameBuf)>,
     // EAPOL and key installation share one serialized driver queue.
-    updates_awaiting_confirm: [Option<Command>; 3],
+    updates_awaiting_confirm: [Option<Command>; MAX_UPDATES],
     pub pairwise_submitted: bool,
 
     // Individual Security Associations.
-    pub ptksa: Fourway,
+    pub ptksa: Ptksa,
     gtksa: ArrayVec<GtkIdentity, GTK_HISTORY_CAPACITY>,
+    #[cfg(feature = "pmf")]
+    pub igtksa: ArrayVec<crate::Igtk, GTK_HISTORY_CAPACITY>,
 }
 
 // IEEE Std 802.11-2016, 12.6.1.3.2
 impl EssSa {
-    pub fn new(ptksa: Fourway) -> Self {
+    pub fn new(ptksa: Ptksa) -> Self {
         Self {
             key_replay_counter: None,
             last_key_frame_buf: None,
-            updates_awaiting_confirm: [None, None, None],
+            updates_awaiting_confirm: [const { None }; MAX_UPDATES],
             pairwise_submitted: false,
             ptksa,
             gtksa: ArrayVec::new(),
+            #[cfg(feature = "pmf")]
+            igtksa: ArrayVec::new(),
         }
     }
 
     pub fn is_established(&self) -> bool {
-        self.ptksa.ptk().is_some() && !self.gtksa.is_empty()
+        let Ptksa::Initialized { method } = &self.ptksa else { return false };
+        #[cfg(feature = "pmf")]
+        if method.cfg.s_protection.requires_pmf() && self.igtksa.is_empty() {
+            return false;
+        }
+        method.ptk().is_some() && !self.gtksa.is_empty()
     }
 
-    fn on_key_confirmed(&mut self, key: Key) -> Result<Option<InstallKey>, Error> {
+    fn on_key_confirmed(&mut self, key: Key) -> Result<Option<Command>, Error> {
         match key {
-            Key::Ptk(key) => Ok(Some(key)),
+            Key::Ptk(key) => Ok(Some(Command::Key(key))),
             Key::Gtk(gtk) => {
                 if self.gtksa.contains(&gtk.identity) {
                     return Ok(None);
@@ -65,15 +112,29 @@ impl EssSa {
                 // Keep the very first entry for comparison with retransmitted M3.
                 let key = InstallKey::new(
                     KeyType::Group,
-                    self.ptksa.cfg.s_protection.cipher(),
+                    self.ptksa.config().s_protection.cipher(),
                     gtk.key_id(),
                     gtk.key_rsc(),
                     gtk.identity.tk(),
                 );
                 self.gtksa.try_push(gtk.identity).map_err(|_| Failure::HistoryFull)?;
-                Ok(Some(key))
+                Ok(Some(Command::Key(key)))
+            }
+            #[cfg(feature = "pmf")]
+            Key::Igtk(igtk) => {
+                if self.igtksa.contains(&igtk) {
+                    return Ok(None);
+                }
+                let index = self.igtksa.len();
+                self.igtksa.try_push(igtk).map_err(|_| Failure::HistoryFull)?;
+                Ok(Some(Command::Igtk(index)))
             }
         }
+    }
+
+    #[cfg(feature = "wpa3")]
+    pub fn on_pmk_available(&mut self, pmk: Pmk) {
+        self.ptksa.initialize(pmk);
     }
 
     pub fn pending(&self) -> Option<&Command> {
@@ -82,16 +143,16 @@ impl EssSa {
 
     fn push_updates(&mut self, new_updates: UpdateSink) -> Result<(), Error> {
         // RX is deferred until the previous batch has been confirmed. Preserve
-        // the order selected by the handshake, filtering repeated GTKs.
+        // the order selected by the handshake, filtering repeated group keys.
         debug_assert!(self.pending().is_none());
         let mut next = 0;
         for update in new_updates {
             let command = match update {
                 SecAssocUpdate::Key(key) => {
-                    let Some(key) = self.on_key_confirmed(key)? else {
+                    let Some(command) = self.on_key_confirmed(key)? else {
                         continue;
                     };
-                    Command::Key(key)
+                    command
                 }
                 SecAssocUpdate::TxEapolKeyFrame { frame, expect_response } => {
                     if expect_response {
@@ -115,6 +176,8 @@ impl EssSa {
         if result == Submission::Failed {
             return Err(match current {
                 Command::Key(_) => Failure::KeyInstallation,
+                #[cfg(feature = "pmf")]
+                Command::Igtk(_) => Failure::KeyInstallation,
                 Command::Tx(_) => Failure::Transmit,
             });
         }
@@ -161,11 +224,14 @@ impl EssSa {
         &self,
         frame: eapol::KeyFrameRx<B>,
     ) -> Result<(), Error> {
-        let protection = &self.ptksa.cfg.protection;
+        let Ptksa::Initialized { method } = &self.ptksa else {
+            return Err(Error::PtkHierarchyInvalidPmkError);
+        };
+        let protection = &method.cfg.protection;
         let verified_frame = Dot11VerifiedKeyFrame::from_frame(frame, protection, None)?;
         match verified_frame.unsafe_get_raw().key_frame_fields.key_info().key_type() {
             eapol::KeyType::PAIRWISE => {
-                FourwayHandshakeFrame::from_verified(verified_frame, None)?;
+                FourwayHandshakeFrame::from_verified(verified_frame, &method.cfg, None)?;
             }
             eapol::KeyType::GROUP_SMK => {
                 GroupKeyHandshakeFrame::from_verified(verified_frame, protection)?;
@@ -180,8 +246,11 @@ impl EssSa {
         frame: eapol::KeyFrameRx<B>,
         source: &mut impl NonceSource,
     ) -> Result<(), Error> {
+        let Ptksa::Initialized { method } = &mut self.ptksa else {
+            return Err(Error::PtkHierarchyInvalidPmkError);
+        };
         // Verify the frame complies with IEEE Std 802.11-2016, 12.7.2.
-        let protection = &self.ptksa.cfg.protection;
+        let protection = &method.cfg.protection;
         let verified_frame =
             Dot11VerifiedKeyFrame::from_frame(frame, protection, self.key_replay_counter)?;
 
@@ -194,18 +263,25 @@ impl EssSa {
         // IEEE Std 802.11-2016, 12.7.2 b.2)
         match raw_frame.key_frame_fields.key_info().key_type() {
             eapol::KeyType::PAIRWISE => {
-                let frame =
-                    FourwayHandshakeFrame::from_verified(verified_frame, self.ptksa.anonce())?;
-                self.ptksa.on_eapol_key_frame(update_sink, frame, source, self.gtksa.first())?;
+                let frame = FourwayHandshakeFrame::from_verified(
+                    verified_frame,
+                    &method.cfg,
+                    method.anonce(),
+                )?;
+                method.on_eapol_key_frame(
+                    update_sink,
+                    frame,
+                    source,
+                    self.gtksa.first(),
+                    #[cfg(feature = "pmf")]
+                    self.igtksa.first(),
+                )?;
             }
             eapol::KeyType::GROUP_SMK => {
                 let frame = GroupKeyHandshakeFrame::from_verified(verified_frame, protection)?;
-                let ptk = self.ptksa.ptk().ok_or(Error::UnexpectedMic)?;
+                let ptk = method.ptk().ok_or(Error::UnexpectedMic)?;
                 let method = group_key::Supplicant {
-                    cfg: group_key::Config {
-                        protection,
-                        a_protection: &self.ptksa.cfg.a_protection,
-                    },
+                    cfg: group_key::Config { protection, a_protection: &method.cfg.a_protection },
                     kck: ptk.kck(),
                     kek: ptk.kek(),
                 };
@@ -225,8 +301,11 @@ impl EssSa {
     // Fuchsia a1aa892e05a backport, IEEE 802.11-2020 12.7.2 and 12.5.2.4.
     // The adapter permits only one report before tearing down the association.
     pub fn on_michael_mic_failure(&mut self, kind: KeyType) -> Result<(), Failure> {
-        let protection = &self.ptksa.cfg.protection;
-        let ptk = self.ptksa.ptk().expect("a submitted pairwise key requires an installed PTK");
+        let Ptksa::Initialized { method } = &self.ptksa else {
+            return Ok(());
+        };
+        let protection = &method.cfg.protection;
+        let ptk = method.ptk().expect("a submitted pairwise key requires an installed PTK");
         let next = self
             .key_replay_counter
             .unwrap_or_default()

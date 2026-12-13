@@ -4,6 +4,8 @@
 
 pub mod exchange;
 pub mod gtk;
+#[cfg(feature = "pmf")]
+pub mod igtk;
 pub mod pmk;
 pub mod ptk;
 

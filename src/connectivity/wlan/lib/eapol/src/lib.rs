@@ -17,8 +17,8 @@ pub const MIC_LEN: usize = 16;
 const HEADER_LEN: usize =
     mem::size_of::<EapolFields>() + mem::size_of::<KeyFrameFields>() + MIC_LEN + KEY_DATA_LEN_BYTES;
 pub const MAX_KEY_DATA_LEN: usize = MAX_EAPOL_LEN - HEADER_LEN;
-// The largest station reply is message 2 with the 24-byte WPA1 element.
-const MAX_TX_LEN: usize = HEADER_LEN + 24;
+// M2 must fit the complete security elements sent in the association request.
+const MAX_TX_LEN: usize = HEADER_LEN + crate::ie::MAX_STATION_IES_LEN;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -28,8 +28,14 @@ pub enum Error {
     BufferTooShort,
     #[error("attempted to parse the wrong frame type")]
     WrongEapolFrame,
-    #[error("packet body length is {} but {} bytes are available", _0, _1)]
-    WrongPacketBodyLength(u16, usize),
+    #[error(
+        "expected packet body of {} bytes from header, but only {} bytes are available",
+        _0,
+        _1
+    )]
+    PacketBodyLengthTooShort(u16, u16),
+    #[error("packet body length is {} but parsed packet body frame is {} bytes", _0, _1)]
+    MismatchedPacketBodyLength(u16, usize),
     #[error("EAPOL frame exceeds the receive limit")]
     FrameTooLong,
     #[error("expected mic length of {} but got a mic of length {}", _0, _1)]
@@ -64,34 +70,34 @@ impl<B: SplitByteSlice> KeyFrameRx<B> {
         }
         let mut reader = BufferReader::new(eapol_pdu_buf);
         let eapol_fields = reader.read::<EapolFields>().ok_or(Error::FrameTruncated)?;
-        // Split off the declared body first. Padding cannot supply any key field,
-        // and the four-byte header is never added to an untrusted u16 length.
-        let body_len = eapol_fields.packet_body_len.get();
+        // Bound all key fields to the declared body. Link-layer padding cannot
+        // supply missing bytes, even when a key length is near u16::MAX.
+        let packet_body_len = eapol_fields.packet_body_len.get();
+        let available = u16::try_from(reader.bytes_remaining()).map_err(|_| Error::FrameTooLong)?;
         let body = reader
-            .read_bytes(usize::from(body_len))
-            .ok_or_else(|| Error::WrongPacketBodyLength(body_len, reader.bytes_remaining()))?;
+            .read_bytes(usize::from(packet_body_len))
+            .ok_or(Error::PacketBodyLengthTooShort(packet_body_len, available))?;
         let mut reader = BufferReader::new(body);
-        match eapol_fields.packet_type {
-            PacketType::KEY => {
-                let key_frame_fields = reader.read().ok_or(Error::FrameTruncated)?;
-                let key_mic = reader.read_bytes(mic_len).ok_or(Error::FrameTruncated)?;
-                let key_data_len = reader.read::<U16>().ok_or(Error::FrameTruncated)?;
-                let key_data =
-                    reader.read_bytes(key_data_len.get().into()).ok_or(Error::FrameTruncated)?;
-                // As in f33, parse extra body bytes. The PSK validator requires
-                // an exact length before the frame can be queued or authenticated.
-                Ok(KeyFrameRx { eapol_fields, key_frame_fields, key_mic, key_data })
-            }
-            _ => Err(Error::WrongEapolFrame),
-        }
-    }
 
-    pub fn has_exact_body_len(&self) -> bool {
-        usize::from(self.eapol_fields.packet_body_len.get())
-            == mem::size_of::<KeyFrameFields>()
-                + self.key_mic.len()
-                + KEY_DATA_LEN_BYTES
-                + self.key_data.len()
+        if eapol_fields.packet_type != PacketType::KEY {
+            return Err(Error::WrongEapolFrame);
+        }
+
+        let key_frame_fields = reader.read().ok_or(Error::FrameTruncated)?;
+        let key_mic = reader.read_bytes(mic_len).ok_or(Error::FrameTruncated)?;
+        let key_data_len = reader.read::<U16>().ok_or(Error::FrameTruncated)?;
+        let expected_body_len = (mem::size_of::<KeyFrameFields>() + mic_len + KEY_DATA_LEN_BYTES)
+            .checked_add(usize::from(key_data_len.get()))
+            .ok_or(Error::FrameTooLong)?;
+        if expected_body_len > usize::from(available) {
+            return Err(Error::FrameTruncated);
+        }
+        // The portable profile permits padding only outside the EAPOL PDU.
+        if usize::from(packet_body_len) != expected_body_len {
+            return Err(Error::MismatchedPacketBodyLength(packet_body_len, expected_body_len));
+        }
+        let key_data = reader.read_bytes(key_data_len.get().into()).ok_or(Error::FrameTruncated)?;
+        Ok(KeyFrameRx { eapol_fields, key_frame_fields, key_mic, key_data })
     }
 
     /// Populates buf with the underlying bytes of this keyframe.
@@ -418,6 +424,7 @@ mod tests {
     use super::*;
     use crate::buffer_writer::BufferWriter;
     use alloc::{vec, vec::Vec};
+    use assert_matches::assert_matches;
 
     #[test]
     fn declared_body_bounds_all_key_fields() {
@@ -438,7 +445,6 @@ mod tests {
         buf[2..4].copy_from_slice(&u16::try_from(MAX_EAPOL_LEN - 4).unwrap().to_be_bytes());
         buf[97..99].copy_from_slice(&u16::try_from(MAX_KEY_DATA_LEN).unwrap().to_be_bytes());
         let frame = KeyFrameRx::parse(MIC_LEN, &buf[..MAX_EAPOL_LEN]).unwrap();
-        assert!(frame.has_exact_body_len());
         assert_eq!(frame.key_data.len(), MAX_KEY_DATA_LEN);
         let mut copy = [0; MAX_EAPOL_LEN];
         frame.write_into(false, &mut BufferWriter::new(&mut copy[..])).unwrap();
@@ -493,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn test_padding_okay() {
+    fn test_padding_inside_declared_body_rejected() {
         let frame: Vec<u8> = vec![
             0x01, 0x03, 0x00, 0x63, 0x02, 0x00, 0x8a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x01, 0x39, 0x5c, 0xc7, 0x6e, 0x1a, 0xe9, 0x9f, 0xa0, 0xb1, 0x22, 0x79,
@@ -504,7 +510,8 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x03, 0x01, 0x02, 0x03, 0x04,
         ];
-        KeyFrameRx::parse(16, &frame[..]).expect("parsing keyframe failed");
+        let result = KeyFrameRx::parse(16, &frame[..]);
+        assert_matches!(result, Err(Error::MismatchedPacketBodyLength(0x63, 0x62)));
     }
 
     #[test]
@@ -551,7 +558,26 @@ mod tests {
             0x03, 0x01, 0x02, 0x03,
         ];
         let result = KeyFrameRx::parse(16, &frame[..]);
-        assert!(matches!(result, Err(Error::WrongPacketBodyLength(0xff, 0x62))));
+        assert_matches!(result, Err(Error::PacketBodyLengthTooShort(0xff, 0x62)));
+    }
+
+    #[test]
+    fn test_extra_bytes_in_eapol_key_data() {
+        let frame: Vec<u8> = vec![
+            0x01, 0x03, 0x00, 0x5f, 0x02, 0x00, 0x8a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x39, 0x5c, 0xc7, 0x6e, 0x1a, 0xe9, 0x9f, 0xa0, 0xb1, 0x22, 0x79,
+            0xfe, 0xc3, 0xb9, 0xa9, 0x9e, 0x1d, 0x9a, 0x21, 0xb8, 0x47, 0x51, 0x38, 0x98, 0x25,
+            0xf8, 0xc7, 0xca, 0x55, 0x86, 0xbc, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x37, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let result = KeyFrameRx::parse(16, &frame[..]);
+        assert_matches!(result, Err(Error::MismatchedPacketBodyLength(0x5f, 0x96)));
     }
 
     #[test]

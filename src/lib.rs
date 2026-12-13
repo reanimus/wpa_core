@@ -1,10 +1,15 @@
-//! A portable WPA/WPA2-Personal supplicant that follows upstream Fuchsia releases.
+//! A portable WPA/WPA2/WPA3-Personal supplicant that follows upstream Fuchsia releases.
 //!
 //! The protocol baseline is [Fuchsia f33](https://fuchsia.googlesource.com/fuchsia/+/08effcaa9f747b896c2a78b44aa2c939e53297c9/src/connectivity/wlan/lib/).
 //! See `UPSTREAM.md` in the crate for the port's adaptations and backports.
 //!
+//! WPA and WPA2 PSK are enabled by default. The experimental `pmf` feature
+//! adds WPA2 with mandatory protected management frames. `wpa3` includes
+//! `pmf` and adds group 19 SAE. For either feature, the driver must implement
+//! management frame protection, BIP-CMAC-128, replay checks and SA Query.
+//!
 //! Keep a single [`Supplicant`] for the lifetime of the event loop. Use
-//! [`Mode::station_ie`] during association, then pass the negotiated parameters
+//! [`Association::station_ies`] during association, then pass the negotiated parameters
 //! to [`Supplicant::start`]. The caller must check that RX is from the associated
 //! peer and keep EAPOL reachable while the ordinary data path is closed.
 //!
@@ -34,15 +39,15 @@
 //!
 //! # Reusing a PMK and roaming
 //!
-//! Keep a [`Pmk`] in the application's network profile. Derive it once with
+//! For PSK networks, keep a [`Pmk`] in the application's network profile. Derive it once with
 //! [`Pmk::derive`] or [`Pmk::derive_while`]. For a raw PSK, bind the imported
 //! key with `Pmk::new(key).for_ssid(ssid)?`. Pass the exact SSID bytes from
 //! the selected network to [`Pmk::for_ssid`] for each association to skip
 //! repeated PBKDF2 work. Drop the profile key when credentials change.
 //! The core discards its copy after accepting M3, so it cannot compare the
 //! new credential with the old one. Each AP must prove possession of the
-//! supplied key in a fresh handshake. PMKSA caching and 802.11r are outside
-//! this API.
+//! supplied key in a fresh handshake. PSK reuse skips key derivation.
+//! Only driver-managed SAE supports PMKSA caching. 802.11r is unsupported.
 //!
 //! The application selects the target AP. Build an [`Association`] for each
 //! candidate using its own advertised elements and the same network profile.
@@ -67,7 +72,7 @@
 //! 1. Start the first association with [`Supplicant::start`]. Once the link
 //!    is [`ready`](Supplicant::ready), call [`Supplicant::begin_roam`] before
 //!    requesting reassociation. The checks require a different BSSID with
-//!    the same SSID, station, protocol and ciphers.
+//!    the same SSID, station and mode, including the SAE method if used.
 //! 2. On success, stop ordinary traffic, remove the old keys from the driver and use
 //!    the new [`AssociationId`] for the target only. Keep checking the sender
 //!    address before [`Supplicant::receive`]. Early EAPOL frames share the
@@ -77,6 +82,65 @@
 //!    [`Supplicant::ready`] before resuming traffic. On driver failure, cancel
 //!    the new ID and clear the link. Returning to the first AP requires a
 //!    fresh association.
+#![cfg_attr(
+    feature = "wpa3",
+    doc = r#"
+# WPA3 authentication before association
+
+Call [`Sae::new`] with the AP's full RSNE and optional RSNXE. It selects
+[`PweMethod::Direct`] if the AP advertises hash-to-element, otherwise
+[`PweMethod::Loop`]. The CSPRNG must supply independent secret values.
+
+```
+use wpa_core::{NonceSource, Sae, SaeError, SaeUpdates};
+
+fn begin_sae(
+    station: [u8; 6], peer: [u8; 6], ssid: &[u8], password: &[u8],
+    rsne: &[u8], rsnxe: Option<&[u8]>, rng: &mut impl NonceSource,
+) -> Result<(Sae, SaeUpdates), SaeError> {
+    let mut sae = Sae::new(station, peer, ssid, password, rsne, rsnxe, rng)?;
+    let updates = sae.initiate_sae();
+    Ok((sae, updates))
+}
+```
+
+Send [`SaeUpdates::frames`] in order as authentication algorithm 3 frames.
+Feed the peer's replies into [`Sae::handle_frame`]. Schedule a new timer
+when [`SaeUpdates::timeout`] changes and call [`Sae::handle_timeout`] with
+that token when due. The caller sets both timer durations and an overall
+SAE deadline. Discard the exchange on transmission failure or rejection.
+
+Once [`SaeStatus::Accepted`], cancel the SAE timer and take the one-use
+[`Association`] with [`Sae::take_association`]. With software SAE, run a
+fresh exchange for each roaming target. Confirm [`Action::InstallIgtk`]
+only after the device has installed the management key and initial IPN.
+
+## Driver-managed SAE and PMKSA caching
+
+When a trusted driver performs SAE or selects a valid PMKSA for this peer,
+use [`DriverSae`]. The driver owns cache lookup, expiry and invalidation.
+Choose [`PmksaCaching::Enabled`] when the station's association request
+will carry the PMKID. Keep the request with its driver operation.
+
+```
+use wpa_core::{Association, ConfigError, DriverSae, PmksaCaching};
+
+fn cached_association(
+    station: [u8; 6], peer: [u8; 6], ssid: &[u8], rsne: &[u8], rsnxe: Option<&[u8]>,
+    pmk: &[u8; 32], pmkid: &[u8; 16],
+) -> Result<Association, ConfigError> {
+    let request = DriverSae::new(station, peer, ssid, rsne, rsnxe, PmksaCaching::Enabled)?;
+    Ok(request.on_pmk_available(pmk, pmkid))
+}
+```
+
+Use [`Association::station_ies`] for the complete request. If firmware
+adds the PMKID itself, give it the base `request.mode().station_ies()`
+before the callback. The core sends the resulting elements in message 2.
+If the PMK arrives during a roam, use [`Supplicant::begin_driver_sae_roam`]
+and [`Supplicant::on_pmk_available`] before [`Supplicant::confirm_roam`].
+"#
+)]
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -86,6 +150,9 @@ extern crate alloc;
 mod organization;
 #[path = "connectivity/wlan/lib/sme/src/client/protection.rs"]
 mod protection;
+#[cfg(feature = "pmf")]
+#[path = "connectivity/wlan/lib/fcg-crypto/src/lib.rs"]
+mod wlan_fcg_crypto;
 #[path = "connectivity/wlan/lib/rsn/src/lib.rs"]
 mod wlan_rsn;
 use wlan_rsn::{key, rsna};
@@ -111,4 +178,15 @@ pub use eapol::MAX_EAPOL_LEN;
 pub use ie::{Cipher, ConfigError, Mode};
 pub use install::{GTK_HISTORY_CAPACITY, InstallKey, KeyType};
 pub use key::Pmk;
+#[cfg(feature = "pmf")]
+pub use key::igtk::Igtk;
 pub use protection::Association;
+#[cfg(feature = "wpa3")]
+pub use wlan_fcg_crypto::sae::{
+    AuthError as SaeError, AuthFrameRx, AuthFrameTx, PweMethod, RejectReason as SaeRejectReason,
+    Timeout as SaeTimeoutKind,
+};
+#[cfg(feature = "wpa3")]
+pub use wlan_rsn::auth::{
+    DriverSae, PmksaCaching, SaeData as Sae, SaeStatus, SaeTimeout, SaeUpdates,
+};

@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 use crate::ConfigError;
+#[cfg(feature = "wpa3")]
+use crate::ie::rsn::pmkid::Pmkid;
 use crate::wlan_rsn::psk::{self, Psk};
 use zeroize::Zeroizing;
 
@@ -31,7 +33,13 @@ impl Ssid {
 /// Drop the retained key when the credential changes or the profile is removed.
 /// The caller controls its lifetime. The supplicant has no global key cache.
 pub struct Pmk {
-    pub(crate) key: Psk,
+    #[cfg_attr(
+        feature = "wpa3",
+        expect(clippy::struct_field_names, reason = "preserve f33 Pmk and PMKID field names")
+    )]
+    pub(crate) pmk: Psk,
+    #[cfg(feature = "wpa3")]
+    pub(crate) pmkid: Option<Pmkid>,
     pub(crate) ssid: Option<Ssid>,
 }
 
@@ -40,7 +48,21 @@ impl Pmk {
     /// starting a connection that should support roaming.
     #[must_use]
     pub fn new(key: [u8; 32]) -> Self {
-        Self { key: Zeroizing::new(key), ssid: None }
+        Self::from_pmk(Zeroizing::new(key))
+    }
+
+    #[cfg(feature = "wpa3")]
+    pub(crate) fn from_sae(pmk: Psk, pmkid: Pmkid) -> Self {
+        Self { pmk, pmkid: Some(pmkid), ssid: None }
+    }
+
+    pub(crate) fn from_pmk(pmk: Psk) -> Self {
+        Self {
+            pmk,
+            #[cfg(feature = "wpa3")]
+            pmkid: None,
+            ssid: None,
+        }
     }
 
     /// Copy a PMK for the specified network without repeating PBKDF2.
@@ -57,7 +79,7 @@ impl Pmk {
         if self.ssid.as_ref().is_some_and(|bound| bound != &ssid) {
             return Err(ConfigError::InvalidSsid);
         }
-        Ok(Self { key: self.key.clone(), ssid: Some(ssid) })
+        Ok(Self { ssid: Some(ssid), ..Self::from_pmk(self.pmk.clone()) })
     }
 
     /// Derive a WPA PSK from 8–63 printable ASCII bytes and a binary SSID.
@@ -101,7 +123,7 @@ mod tests {
                 true
             })
             .unwrap();
-            assert_eq!(*polled.key, *pmk.key);
+            assert_eq!(*polled.pmk, *pmk.pmk);
             assert_eq!(calls, 128);
         }
     }
@@ -118,12 +140,12 @@ mod tests {
                 assert!(matches!(pmk.for_ssid(other), Err(ConfigError::InvalidSsid)));
             }
             let mut copy = pmk.for_ssid(ssid).unwrap();
-            assert_eq!(copy.key, pmk.key);
-            copy.key.zeroize();
-            assert_ne!(copy.key, pmk.key);
+            assert_eq!(copy.pmk, pmk.pmk);
+            copy.pmk.zeroize();
+            assert_ne!(copy.pmk, pmk.pmk);
             let another = pmk.for_ssid(ssid).unwrap();
             drop(pmk);
-            assert_ne!(another.key, copy.key);
+            assert_ne!(another.pmk, copy.pmk);
             assert!(matches!(another.for_ssid(b"different"), Err(ConfigError::InvalidSsid)));
         }
     }

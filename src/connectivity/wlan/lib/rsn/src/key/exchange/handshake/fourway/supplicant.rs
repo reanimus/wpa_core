@@ -5,12 +5,13 @@
 use crate::eapol::{self, KeyFrameBuf};
 use crate::key::exchange::handshake::fourway::{self, Config, FourwayHandshakeFrame};
 use crate::key::exchange::{Key, compute_mic_from_buf};
-use crate::key::gtk::{Gtk, GtkIdentity};
+use crate::key::gtk::GtkIdentity;
 use crate::key::ptk::Ptk;
 use crate::rsna::{
     Dot11VerifiedKeyFrame, NegotiatedProtection, ProtectionType, SecAssocUpdate, UnverifiedKeyData,
     UpdateSink,
 };
+use crate::wlan_rsn::key_data::GroupKeys;
 use crate::wlan_rsn::{Error, key_data, psk::Psk, rsn_ensure};
 use crate::{Failure, InstallKey, KeyType, NonceSource};
 use zerocopy::SplitByteSlice;
@@ -55,7 +56,7 @@ fn create_message_2<B: SplitByteSlice>(
         .with_key_type(msg1.key_frame_fields.key_info().key_type())
         .with_key_mic(true);
 
-    let key_data = cfg.s_protection.station_ie();
+    let key_data = cfg.station_ies();
 
     let msg2 = eapol::KeyFrameTx::new(
         msg1.eapol_fields.version,
@@ -85,22 +86,23 @@ fn handle_message_3<B: SplitByteSlice>(
     kck: &[u8],
     kek: &[u8; 16],
     msg3: FourwayHandshakeFrame<B>,
-) -> Result<(KeyFrameBuf, Option<Gtk>), Error> {
+) -> Result<(KeyFrameBuf, Option<GroupKeys>), Error> {
     let negotiated_protection = &cfg.protection;
     let mut scratch = Zeroizing::new([0; eapol::MAX_KEY_DATA_LEN]);
-    let (frame, gtk) = match msg3.get() {
+    let (frame, keys) = match msg3.get() {
         Dot11VerifiedKeyFrame::WithUnverifiedMic(unverified_mic) => {
             match unverified_mic.verify_mic(kck, negotiated_protection)? {
                 UnverifiedKeyData::Encrypted(encrypted) => {
                     let (frame, data) =
                         encrypted.decrypt(kek, negotiated_protection, &mut scratch[..])?;
-                    let gtk = key_data::extract_gtk(
+                    let keys = key_data::extract_key_data(
                         data,
                         negotiated_protection,
                         &cfg.a_protection,
                         KeyType::Pairwise,
+                        frame.key_frame_fields.key_rsc.get(),
                     )?;
-                    (frame, gtk)
+                    (frame, keys)
                 }
                 UnverifiedKeyData::NotEncrypted(keyframe) => {
                     // WFA, WPA1 Spec. 3.1, Chapter 2.2.4
@@ -109,11 +111,12 @@ fn handle_message_3<B: SplitByteSlice>(
                         negotiated_protection.protection_type == ProtectionType::LegacyWpa1,
                         Error::InvalidKeyDataContent
                     );
-                    key_data::extract_gtk(
+                    key_data::extract_key_data(
                         &keyframe.key_data,
                         negotiated_protection,
                         &cfg.a_protection,
                         KeyType::Pairwise,
+                        0,
                     )?;
                     (keyframe, None)
                 }
@@ -124,25 +127,7 @@ fn handle_message_3<B: SplitByteSlice>(
 
     // Proceed only after checking the Authenticator's announced protection.
     let msg4 = create_message_4(negotiated_protection, kck, &frame)?;
-    match gtk {
-        Some(gtk) => {
-            let rsc = frame.key_frame_fields.key_rsc.get();
-            Ok((
-                msg4,
-                Some(Gtk::from_bytes(
-                    gtk.gtk,
-                    negotiated_protection.group_data,
-                    gtk.info.key_id(),
-                    rsc,
-                )?),
-            ))
-        }
-        // In WPA1 a GTK is not specified until a subsequent GroupKey handshake.
-        None if negotiated_protection.protection_type == ProtectionType::LegacyWpa1 => {
-            Ok((msg4, None))
-        }
-        None => Err(Error::InvalidKeyDataContent),
-    }
+    Ok((msg4, keys))
 }
 
 // IEEE Std 802.11-2016, 12.7.6.5
@@ -203,6 +188,7 @@ impl Fourway {
         frame: FourwayHandshakeFrame<B>,
         nonce_rdr: &mut impl NonceSource,
         expected_gtk: Option<&GtkIdentity>,
+        #[cfg(feature = "pmf")] expected_igtk: Option<&crate::Igtk>,
     ) -> Result<(), Error> {
         let cfg = &self.cfg;
         match (&self.state, frame.message_number()) {
@@ -248,14 +234,14 @@ impl Fourway {
                 };
                 // Fuchsia f4a27ce7735 backport. Keep the pending PTK and
                 // expected ANonce on a rejected M3, including a bad MIC.
-                let (msg4, gtk) = handle_message_3(cfg, ptk.kck(), ptk.kek(), frame)?;
+                let (msg4, keys) = handle_message_3(cfg, ptk.kck(), ptk.kek(), frame)?;
                 let pairwise =
                     InstallKey::new(KeyType::Pairwise, cfg.s_protection.cipher(), 0, rsc, ptk.tk());
                 update_sink
                     .push(SecAssocUpdate::TxEapolKeyFrame { frame: msg4, expect_response: false });
                 update_sink.push(SecAssocUpdate::Key(Key::Ptk(pairwise)));
-                if let Some(gtk) = gtk {
-                    update_sink.push(SecAssocUpdate::Key(Key::Gtk(gtk)));
+                if let Some(keys) = keys {
+                    keys.install(update_sink);
                 }
 
                 // Group rekeys and M3 retransmissions need just KCK and KEK.
@@ -269,12 +255,17 @@ impl Fourway {
                 self.state = State::KeysInstalled { ptk, anonce };
             }
             (State::KeysInstalled { ptk, .. }, fourway::MessageNumber::Message3) => {
-                // Allow message 3 replays for robustness but never reinstall PTK or GTK.
-                let (msg4, gtk) = handle_message_3(cfg, ptk.kck(), ptk.kek(), frame)?;
-                // Compare against the original GTK even after a group rotation.
+                // Allow message 3 replays for robustness but never reinstall PTK, GTK or IGTK.
+                let (msg4, keys) = handle_message_3(cfg, ptk.kck(), ptk.kek(), frame)?;
+                // Compare against the original keys even after a group rotation.
                 // WPA1 only supplies the GTK in the separate group exchange.
-                if let Some(ref gtk) = gtk {
-                    rsn_ensure!(Some(&gtk.identity) == expected_gtk, Error::InvalidKeyDataContent);
+                if let Some(ref keys) = keys {
+                    rsn_ensure!(
+                        Some(&keys.gtk.identity) == expected_gtk,
+                        Error::InvalidKeyDataContent
+                    );
+                    #[cfg(feature = "pmf")]
+                    rsn_ensure!(keys.igtk.as_ref() == expected_igtk, Error::InvalidKeyDataContent);
                 }
                 update_sink
                     .push(SecAssocUpdate::TxEapolKeyFrame { frame: msg4, expect_response: false });

@@ -9,8 +9,16 @@ use core::fmt;
 
 // IEEE Std 802.11-2016, 9.4.2.25.3, Table 9-133
 pub const PSK: u8 = 2;
+#[cfg(feature = "pmf")]
+pub const PSK_SHA256: u8 = 6;
+#[cfg(feature = "pmf")]
+pub const SAE: u8 = 8;
 
 pub const AKM_PSK: Akm = Akm::new_dot11(PSK);
+#[cfg(feature = "pmf")]
+pub const AKM_PSK_SHA256: Akm = Akm::new_dot11(PSK_SHA256);
+#[cfg(feature = "wpa3")]
+pub const AKM_SAE: Akm = Akm::new_dot11(SAE);
 
 #[derive(PartialOrd, PartialEq, Eq, Clone, Copy)]
 pub struct Akm {
@@ -28,7 +36,17 @@ impl Akm {
     /// Only AKMs specified in IEEE 802.11-2016, 9.4.2.25.4, Table 9-133 have known algorithms.
     pub fn has_known_algorithm(&self) -> bool {
         // Support MSFT PSK for WPA1 as well as 802.11 PSK.
-        (!self.is_vendor_specific() || self.oui == Oui::MSFT) && self.suite_type == PSK
+        if self.is_vendor_specific() {
+            return self.oui == Oui::MSFT && self.suite_type == PSK;
+        }
+        match self.suite_type {
+            PSK => true,
+            #[cfg(feature = "pmf")]
+            PSK_SHA256 => true,
+            #[cfg(feature = "wpa3")]
+            SAE => true,
+            _ => false,
+        }
     }
 
     pub fn is_vendor_specific(&self) -> bool {

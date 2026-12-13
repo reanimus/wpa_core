@@ -6,6 +6,11 @@ license = "BSD-2-Clause"
 publish = false
 description = "Standalone no_std checks for wpa_core using public, synthetic test credentials"
 
+[features]
+default = []
+pmf = ["wpa_core/pmf"]
+wpa3 = ["pmf", "wpa_core/wpa3"]
+
 [dependencies]
 wpa_core = { path = ".." }
 

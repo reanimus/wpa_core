@@ -10,7 +10,9 @@ impl<R: NonceSource> Supplicant<R> {
     /// Commit to an ordinary roam before requesting reassociation.
     ///
     /// Build `target` with the new AP's IEs and the same network credential
-    /// using [`crate::Pmk::for_ssid`]. Both associations need an SSID binding.
+    /// using [`crate::Pmk::for_ssid`] or the target's own SAE result. Both associations
+    /// need an SSID binding and the same mode, including the SAE password
+    /// element method when applicable.
     ///
     /// Success closes the data gate, drops the old keys and invalidates `id`.
     /// Clear driver keys and stop old traffic. Tag only the target AP's events
@@ -31,11 +33,13 @@ impl<R: NonceSource> Supplicant<R> {
     ) -> Result<AssociationId, Error> {
         let current = &self.check_id(id)?.supplicant;
         let cfg = current.config();
-        let valid_target = cfg.protection == target.negotiated_protection
-            && cfg.s_addr == target.station
-            && cfg.a_addr != target.ap
+        let next = target.ptksa.config();
+        let valid_target = cfg.protection == next.protection
+            && cfg.s_protection == next.s_protection
+            && cfg.s_addr == next.s_addr
+            && cfg.a_addr != next.a_addr
             && current.ssid.is_some()
-            && current.ssid == target.pmk.ssid;
+            && current.ssid == target.ssid;
         self.check_start(now)?;
         if !self.ready() {
             return Err(Error::NotReady);
@@ -48,6 +52,50 @@ impl<R: NonceSource> Supplicant<R> {
         self.new_session(target, Phase::Roaming)
     }
 
+    /// Start a roam when the driver can report its SAE key only during
+    /// reassociation. Use the returned ID for [`Self::on_pmk_available`] before
+    /// [`Self::confirm_roam`]. Both events share the normal roam deadline.
+    /// Discard frames received before the driver supplies the PMK.
+    ///
+    /// # Errors
+    ///
+    /// Same preflight and recovery rules as [`Self::begin_roam`].
+    #[cfg(feature = "wpa3")]
+    pub fn begin_driver_sae_roam(
+        &mut self,
+        id: AssociationId,
+        target: crate::DriverSae,
+        now: u64,
+    ) -> Result<AssociationId, Error> {
+        self.begin_roam(id, target.association, now)
+    }
+
+    /// Supply the target driver's PMK and PMKID once during a pending
+    /// [`Self::begin_driver_sae_roam`]. Returns the expected station elements
+    /// after firmware insertion. For a connection or a key available before
+    /// roaming, use [`crate::DriverSae::on_pmk_available`] instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::StaleEvent`] rejects a different ID, a duplicate callback or a
+    /// link that did not request a key. Timing failures require [`Error::Recovery`].
+    #[cfg(feature = "wpa3")]
+    pub fn on_pmk_available(
+        &mut self,
+        id: AssociationId,
+        pmk: &[u8; 32],
+        pmkid: &[u8; 16],
+        now: u64,
+    ) -> Result<&[u8], Error> {
+        let s = self.check_id(id)?;
+        if s.phase != Phase::Roaming || !s.supplicant.awaiting_pmk() {
+            return Err(Error::StaleEvent);
+        }
+        self.advance(now)?;
+        let s = self.session.as_mut().ok_or(Error::StaleEvent)?;
+        Ok(s.supplicant.on_pmk_available(pmk, pmkid))
+    }
+
     /// Report a successful reassociation with the BSSID supplied by the driver.
     /// A mismatch forces recovery. A match starts the fresh handshake and
     /// processes queued EAPOL. Service [`Self::pending`] before waiting again.
@@ -56,6 +104,7 @@ impl<R: NonceSource> Supplicant<R> {
     ///
     /// Returns [`Error::StaleEvent`] unless this handoff is pending. A BSSID
     /// mismatch, timing failure or fatal queued frame returns [`Error::Recovery`].
+    /// [`Error::NotReady`] means a driver SAE roam still needs the target key.
     pub fn confirm_roam(
         &mut self,
         id: AssociationId,
@@ -69,6 +118,10 @@ impl<R: NonceSource> Supplicant<R> {
         let s = self.session.as_mut().ok_or(Error::StaleEvent)?;
         if s.supplicant.config().a_addr != bssid {
             return self.fail(Failure::UnexpectedBssid);
+        }
+        #[cfg(feature = "wpa3")]
+        if s.supplicant.awaiting_pmk() {
+            return Err(Error::NotReady);
         }
         s.phase = Phase::Authenticating;
         self.drain_rx()

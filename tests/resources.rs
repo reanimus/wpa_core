@@ -7,7 +7,7 @@ use wpa_core::{
 };
 
 mod common;
-use common::{AP, MODES, STA, fixture, raw_pmk, roam_ap, vector};
+use common::{AP, STA, fixture, raw_pmk, roam_ap, vector};
 
 #[derive(Clone, Copy, Default)]
 struct Counts {
@@ -93,7 +93,7 @@ fn deriving_credentials_needs_no_heap() {
 
 #[test]
 fn session_footprint_for_all_modes() {
-    for mode in MODES {
+    for mode in common::psk_modes() {
         measure_session(mode);
     }
 }
@@ -142,7 +142,10 @@ fn measure_session(mode: Mode) {
         actions += 1;
     }
     assert!(core.ready());
-    assert_eq!(actions, if initial_group.is_some() { 7 } else { 6 });
+    assert_eq!(
+        actions,
+        6 + usize::from(initial_group.is_some()) + 2 * usize::from(mode.requires_pmf())
+    );
 
     let target =
         Association::new(mode, STA, bssid, key(), &target_ie, target_rsnxe.as_deref()).unwrap();
@@ -175,4 +178,174 @@ fn measure_session(mode: Mode) {
     println!(
         "{mode:?} with test nonce source {inline} bytes inline, {reserved} bytes reserved on heap, no event allocations"
     );
+}
+
+#[cfg(feature = "wpa3")]
+fn finish_protected_exchange(
+    core: &mut Supplicant<impl wpa_core::NonceSource>,
+    id: wpa_core::AssociationId,
+    m3: &[u8],
+    rekey: &[u8],
+    now: u64,
+) {
+    assert_eq!(core.receive(id, m3, now), Ok(Disposition::Queued));
+    assert_eq!(core.receive(id, rekey, now), Ok(Disposition::Queued));
+    let mut actions = 0;
+    while let Some((token, _)) = core.pending() {
+        core.confirm(token, Submission::Submitted, now + 1).unwrap();
+        actions += 1;
+    }
+    assert_eq!(actions, 8);
+    assert!(core.ready());
+}
+
+#[cfg(feature = "wpa3")]
+#[test]
+fn driver_sae_connection_and_roam_need_no_event_allocations() {
+    use wpa_core::{DriverSae, PmksaCaching, PweMethod};
+
+    for method in [PweMethod::Loop, PweMethod::Direct] {
+        let mode = Mode::Wpa3(method);
+        let xe = (method == PweMethod::Direct).then_some([244, 1, 0x20].as_slice());
+        let ssid = fixture(mode, "ssid");
+        let bssid = roam_ap();
+        let [ie, m1, m3, rekey, station] =
+            ["ie", "m1", "m3", "rekey", "cached_station"].map(|name| fixture(mode, name));
+        let [other_ie, other_m1, other_m3, other_rekey, other_station] = [
+            "roam_ie",
+            "roam_m1",
+            "roam_m3",
+            "roam_rekey",
+            "roam_cached_station",
+        ]
+        .map(|name| fixture(mode, name));
+        let [pmk, other_pmk] =
+            ["pmk", "roam_pmk"].map(|name| fixture(mode, name).try_into().unwrap());
+        let [pmkid, other_pmkid] =
+            ["pmkid", "roam_pmkid"].map(|name| fixture(mode, name).try_into().unwrap());
+        let mut nonce: [u8; 32] = vector("snonce").try_into().unwrap();
+        let mut core = Supplicant::new(|out: &mut [u8; 32]| {
+            *out = nonce;
+            nonce[0] ^= 1;
+            Ok(())
+        })
+        .unwrap();
+
+        STATS.set(Counts {
+            enabled: true,
+            ..Counts::default()
+        });
+        let request = |peer, ie: &[u8]| {
+            DriverSae::new(STA, peer, &ssid, ie, xe, PmksaCaching::Enabled).unwrap()
+        };
+        let first = request(AP, &ie).on_pmk_available(&pmk, &pmkid);
+        assert_eq!(first.station_ies(), station);
+        let id = core.start(first, 0).unwrap();
+        assert_eq!(core.receive(id, &m1, 0), Ok(Disposition::Accepted));
+        finish_protected_exchange(&mut core, id, &m3, &rekey, 0);
+        let next = core
+            .begin_driver_sae_roam(id, request(bssid, &other_ie), 2)
+            .unwrap();
+        let ies = core
+            .on_pmk_available(next, &other_pmk, &other_pmkid, 3)
+            .unwrap();
+        assert_eq!(ies, other_station);
+        assert_eq!(core.receive(next, &other_m1, 3), Ok(Disposition::Queued));
+        core.confirm_roam(next, bssid, 4).unwrap();
+        finish_protected_exchange(&mut core, next, &other_m3, &other_rekey, 4);
+        core.cancel(next).unwrap();
+        let counts = STATS.replace(Counts::default());
+        assert_eq!(counts.allocated, 0);
+        assert_eq!(counts.freed, 0);
+    }
+}
+
+#[cfg(feature = "wpa3")]
+#[test]
+fn sae_through_protected_rekey_needs_no_event_allocations() {
+    use wpa_core::{AuthFrameRx, PweMethod, Sae, SaeStatus};
+
+    for method in [PweMethod::Loop, PweMethod::Direct] {
+        let mode = Mode::Wpa3(method);
+        let [
+            ssid,
+            password,
+            ie,
+            rand,
+            mask,
+            commit,
+            confirm,
+            m1,
+            m3,
+            rekey,
+        ] = [
+            "ssid",
+            "password",
+            "ie",
+            "sta_rand",
+            "sta_mask",
+            "ap_commit",
+            "ap_confirm",
+            "m1",
+            "m3",
+            "rekey",
+        ]
+        .map(|name| fixture(mode, name));
+        let (xe, status_code) = match method {
+            PweMethod::Loop => (None, 0),
+            PweMethod::Direct => (Some([244, 1, 0x20].as_slice()), 126),
+        };
+        let mut draws = [&rand, &mask].into_iter();
+        let nonce = vector("snonce");
+        let mut core = Supplicant::new(|out: &mut [u8; 32]| {
+            out.copy_from_slice(&nonce);
+            Ok(())
+        })
+        .unwrap();
+
+        STATS.set(Counts {
+            enabled: true,
+            ..Counts::default()
+        });
+        let mut sae = Sae::new(
+            STA,
+            AP,
+            &ssid,
+            &password,
+            &ie,
+            xe,
+            &mut |out: &mut [u8; 32]| {
+                out.copy_from_slice(draws.next().ok_or(EntropyError)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sae.initiate_sae().frames().len(), 1);
+        let reply = sae.handle_frame(
+            AP,
+            AuthFrameRx {
+                seq: 1,
+                status_code,
+                body: &commit,
+            },
+        );
+        assert_eq!(reply.frames().len(), 1);
+        let success = sae.handle_frame(
+            AP,
+            AuthFrameRx {
+                seq: 2,
+                status_code: 0,
+                body: &confirm,
+            },
+        );
+        assert_eq!(success.status, SaeStatus::Accepted);
+        let id = core.start(sae.take_association().unwrap(), 0).unwrap();
+        drop(sae);
+        assert_eq!(core.receive(id, &m1, 0), Ok(Disposition::Accepted));
+        finish_protected_exchange(&mut core, id, &m3, &rekey, 0);
+        core.cancel(id).unwrap();
+        let counts = STATS.replace(Counts::default());
+        assert_eq!(counts.allocated, 0);
+        assert_eq!(counts.freed, 0);
+    }
 }

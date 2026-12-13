@@ -2,107 +2,63 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::frame::{write_commit, write_confirm};
+use super::frame::{MAX_TOKEN_LEN, token, write_commit, write_confirm};
 use super::{
-    AntiCloggingTokenMsg, CommitMsg, ConfirmMsg, Key, RejectReason, SaeHandshake, SaeParameters,
-    SaeUpdate, SaeUpdateSink, Timeout,
+    AntiCloggingTokenMsg, AuthError, CommitMsg, ConfirmMsg, Key, PweMethod, RejectReason,
+    SaeHandshake, SaeParameters, SaeUpdate, SaeUpdateSink, Timeout,
 };
-use crate::boringssl::{Bignum, BignumCtx};
-use crate::fcg::FiniteCyclicGroup;
-use anyhow::{Error, bail, format_err};
-use log::{error, warn};
-use wlan_statemachine::*;
+use crate::NonceSource;
+use crate::wlan_fcg_crypto::{ecc::Group, fcg::FiniteCyclicGroup, hmac_utils};
+use arrayvec::ArrayVec;
+use p256::{ProjectivePoint, Scalar, elliptic_curve::PrimeField};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
-// TODO(https://fxbug.dev/42118302): Handle received timeouts.
-// TODO(https://fxbug.dev/42118769): Handle BadGrp/DiffGrp.
-// TODO(https://fxbug.dev/42118770): Handle frame status.
-
-/// We store an FcgConstructor rather than a FiniteCyclicGroup so that our handshake
-/// can impl `Send`. FCGs are not generally `Send`, so we construct them on the fly.
-type FcgConstructor<E> =
-    Box<dyn Fn() -> Result<Box<dyn FiniteCyclicGroup<Element = E>>, Error> + Send + 'static>;
-
-struct SaeConfiguration<E> {
-    fcg: FcgConstructor<E>,
-    params: SaeParameters,
-    pwe: Vec<u8>,
-}
-
-struct Commit<E> {
-    scalar: Bignum,
-    element: E,
+struct SaeConfiguration {
+    pwe_method: PweMethod,
+    pwe: Zeroizing<ProjectivePoint>,
 }
 
 struct SerializedCommit {
-    scalar: Vec<u8>,
-    element: Vec<u8>,
+    scalar: [u8; 32],
+    element: [u8; 64],
 }
 
-#[derive(Debug, PartialEq)]
-struct Kck(Vec<u8>);
+type Kck = Zeroizing<[u8; 32]>;
 
-impl<E> Commit<E> {
-    /// IEEE 802.11-2016 12.4.7.4
-    /// Returns the serialized scalar and element with appropriate padding as needed.
-    fn serialize(&self, config: &SaeConfiguration<E>) -> Result<SerializedCommit, Error> {
-        let fcg = (config.fcg)()?;
-        let scalar_size = fcg.scalar_size()?;
-        let scalar = self.scalar.to_be_vec(scalar_size);
-        let element = fcg.element_to_octets(&self.element)?;
-        Ok(SerializedCommit { scalar, element })
-    }
-}
+struct SaeNew;
 
-impl SerializedCommit {
-    fn deserialize<E>(&self, config: &SaeConfiguration<E>) -> Result<Commit<E>, Error> {
-        let fcg = (config.fcg)()?;
-        let scalar = Bignum::new_from_slice(&self.scalar[..])?;
-        let element = match fcg.element_from_octets(&self.element)? {
-            Some(element) => element,
-            None => bail!("Attempted to deserialize invalid FCG element"),
-        };
-        Ok(Commit { scalar, element })
-    }
-}
-
-struct SaeNew<E> {
-    config: SaeConfiguration<E>,
-}
-
-struct SaeCommitted<E> {
-    config: SaeConfiguration<E>,
-    rand: Vec<u8>,
+struct SaeCommitted {
+    config: SaeConfiguration,
+    rand: Zeroizing<Scalar>,
     commit: SerializedCommit,
     sync: u16,
-    anti_clogging_token: Vec<u8>,
+    anti_clogging_token: ArrayVec<u8, MAX_TOKEN_LEN>,
 }
 
-struct SaeConfirmed<E> {
-    config: SaeConfiguration<E>,
+struct SaeConfirmed {
+    pwe_method: PweMethod,
     commit: SerializedCommit,
     peer_commit: SerializedCommit,
     kck: Kck,
-    key: Key,
+    key: Option<Key>,
     sc: u16, // send confirm
     rc: u16, // receive confirm
     sync: u16,
 }
 
-// Everything is finished in this state. We keep around the old SaeConfirmed struct in case we need
-// to replay our confirm frame.
-struct SaeAccepted<E>(SaeConfirmed<E>);
-struct SaeFailed;
+// Keep the KCK and commits for a peer that missed our last confirm. The
+// PMK is transferred exactly once to the caller when entering this state.
+struct SaeAccepted(SaeConfirmed);
 
-statemachine!(
-    enum SaeHandshakeState<E>,
-    () => SaeNew<E>,
-    SaeNew<E> => [SaeCommitted<E>, SaeConfirmed<E>, SaeFailed],
-    // SaeCommitted does not self-loop because a retry does not update any state.
-    SaeCommitted<E> => [SaeConfirmed<E>, SaeFailed],
-    // SaeConfirmed can self-loop because retries increment send_confirm.
-    SaeConfirmed<E> => [SaeAccepted<E>, SaeFailed, SaeConfirmed<E>],
-    SaeAccepted<E> => SaeFailed,
-);
+#[expect(clippy::enum_variant_names, reason = "preserve f33 SAE transition names")]
+enum SaeHandshakeState {
+    SaeNew(SaeCommitted),
+    SaeCommitted(SaeCommitted),
+    SaeConfirmed(SaeConfirmed),
+    SaeAccepted(SaeAccepted),
+    SaeFailed,
+}
 
 /// This enum is used in any place where an operation can either succeed, or result in silently
 /// dropping the received frame.
@@ -113,212 +69,176 @@ enum FrameResult<T> {
     Drop,
 }
 
-impl<T> std::fmt::Debug for FrameResult<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Proceed(_) => write!(f, "FrameResult::Proceed"),
-            Self::Drop => write!(f, "FrameResult::Drop"),
-        }
-    }
+// Fuchsia 7bf73f99761. Do not reduce a peer's scalar modulo the order.
+// from_repr checks the upper bound and the array conversion checks the length.
+fn parse_scalar(bytes: &[u8]) -> Option<Scalar> {
+    let scalar = Scalar::from_repr(bytes.try_into().ok()?).into_option()?;
+    (scalar != Scalar::ZERO && scalar != Scalar::ONE).then_some(scalar)
 }
 
 /// IEEE 802.11-2016 12.4.5.4
-/// Returns the calculated pairwise key and peer commit, or None if the given peer element is
-/// invalid.
-fn process_commit<E>(
-    config: &SaeConfiguration<E>,
-    rand: &Bignum,
-    commit: &Commit<E>,
+/// Returns the calculated pairwise key and peer commit, or Drop if the given peer scalar or
+/// element is invalid.
+fn process_commit(
+    config: &SaeConfiguration,
+    rand: &Scalar,
+    commit: &SerializedCommit,
     peer_scalar: &[u8],
     peer_element: &[u8],
-) -> Result<FrameResult<(Commit<E>, Kck, Key)>, RejectReason> {
-    let fcg = (config.fcg)()?;
-    // Parse the peer element.
-    let peer_commit = match fcg.element_from_octets(peer_element)? {
-        Some(element) => Commit { scalar: Bignum::new_from_slice(peer_scalar)?, element },
-        None => return Ok(FrameResult::Drop),
+) -> FrameResult<(SerializedCommit, Kck, Key)> {
+    let Some(scalar) = parse_scalar(peer_scalar) else {
+        return FrameResult::Drop;
+    };
+    let Some(element) = Group.element_from_octets(peer_element) else {
+        return FrameResult::Drop;
+    };
+    let Some(local_scalar) = parse_scalar(&commit.scalar) else {
+        return FrameResult::Drop;
     };
 
-    let pwe =
-        fcg.element_from_octets(&config.pwe)?.ok_or_else(|| format_err!("Could not unwrap PWE"))?;
-    let element_k = fcg.scalar_op(
-        rand,
-        &fcg.elem_op(&fcg.scalar_op(&peer_commit.scalar, &pwe)?, &peer_commit.element)?,
-    )?;
-    let k = match fcg.map_to_secret_value(&element_k)? {
-        Some(k) => k,
-        None => return Ok(FrameResult::Drop), // This is an auth failure.
+    let multiple = Zeroizing::new(Group.scalar_op(&scalar, &config.pwe));
+    let sum = Zeroizing::new(Group.elem_op(&multiple, &element));
+    let element_k = Zeroizing::new(Group.scalar_op(rand, &sum));
+    let Some(k) = Group.map_to_secret_value(&element_k) else {
+        return FrameResult::Drop;
     };
-    let ctx = BignumCtx::new()?;
-    let keyseed = config.params.hmac.hkdf_extract(&[0u8; 32][..], &k);
-    let sha_ctx = peer_commit
-        .scalar
-        .mod_add(&commit.scalar, &fcg.order()?, &ctx)?
-        .to_be_vec(fcg.scalar_size()?);
-    let q = config.params.hmac.bits();
-    let kck_and_pmk =
-        config.params.hmac.kdf_hash_length(&keyseed[..], "SAE KCK and PMK", &sha_ctx[..], q + 256);
-    let kck = kck_and_pmk[0..q / 8].to_vec();
-    let pmk = kck_and_pmk[q / 8..(q + 256) / 8].to_vec();
-    let pmkid = sha_ctx[0..16].to_vec();
-    Ok(FrameResult::Proceed((peer_commit, Kck(kck), Key { pmk, pmkid })))
+    let keyseed = hmac_utils::hkdf_extract(&[0u8; 32], &k[..]);
+    let sha_ctx = (scalar + local_scalar).to_bytes();
+    let mut kck_and_pmk = Zeroizing::new([0; 64]);
+    hmac_utils::kdf_hash_length(&keyseed[..], "SAE KCK and PMK", &sha_ctx, &mut kck_and_pmk[..]);
+    let mut kck = Zeroizing::new([0; 32]);
+    let mut pmk = Zeroizing::new([0; 32]);
+    let mut pmkid = [0; 16];
+    kck.copy_from_slice(&kck_and_pmk[..32]);
+    pmk.copy_from_slice(&kck_and_pmk[32..]);
+    pmkid.copy_from_slice(&sha_ctx[..16]);
+    let peer_commit = SerializedCommit {
+        scalar: scalar.to_bytes().into(),
+        element: Group.element_to_octets(&element),
+    };
+    FrameResult::Proceed((peer_commit, kck, Key { pmk, pmkid }))
 }
 
 /// IEEE 802.11-2016 12.4.5.{5,6}
-/// Computes the confirm value for sending or validating a confirm message. This can only fail from
-/// an internal error.
-fn compute_confirm<E>(
-    config: &SaeConfiguration<E>,
+/// Computes the confirm value for sending or validating a confirm message.
+fn compute_confirm(
     kck: &Kck,
     send_confirm: u16,
     commit1: &SerializedCommit,
     commit2: &SerializedCommit,
-) -> Result<Vec<u8>, RejectReason> {
-    Ok(config.params.hmac.confirm(
-        &kck.0[..],
+) -> Zeroizing<[u8; 32]> {
+    hmac_utils::confirm(
+        &kck[..],
         send_confirm,
         &[&commit1.scalar[..], &commit1.element[..], &commit2.scalar[..], &commit2.element[..]],
-    ))
+    )
 }
 
 /// Helper function to reject the authentication after too many retries.
-fn check_sync(sync: &u16) -> Result<(), RejectReason> {
+fn check_sync(sync: u16) -> Result<(), RejectReason> {
     // IEEE says we should only fail if sync exceeds our limit, but failing on equality as well gives
     // MAX_RETRIES_PER_EXCHANGE slightly more obvious behavior.
-    if *sync >= super::MAX_RETRIES_PER_EXCHANGE {
-        Err(RejectReason::TooManyRetries)
-    } else {
-        Ok(())
-    }
+    if sync >= super::MAX_RETRIES_PER_EXCHANGE { Err(RejectReason::TooManyRetries) } else { Ok(()) }
 }
 
 /// IEEE 802.11-2016 12.4.5.3
-impl<E> SaeNew<E> {
-    fn commit(&self) -> Result<(Vec<u8>, SerializedCommit), Error> {
-        let fcg = (self.config.fcg)()?;
-        let order = fcg.order()?;
-        let ctx = BignumCtx::new()?;
-        let (rand, mask, scalar) = loop {
-            // 1 < rand < order
-            let rand = Bignum::rand(&order.sub(Bignum::new_from_u64(2)?)?)?
-                .add(Bignum::new_from_u64(2)?)?;
-            // 1 < mask < order
-            let mask = Bignum::rand(&order.sub(Bignum::new_from_u64(2)?)?)?
-                .add(Bignum::new_from_u64(2)?)?;
-            let commit_scalar = rand.mod_add(&mask, &order, &ctx)?;
-            if !commit_scalar.is_zero() && !commit_scalar.is_one() {
-                break (rand, mask, commit_scalar);
+impl SaeNew {
+    fn commit(
+        config: SaeConfiguration,
+        source: &mut impl NonceSource,
+    ) -> Result<SaeCommitted, AuthError> {
+        // Rejection sampling avoids modulo bias. Bound retries even for a
+        // faulty entropy source. Never substitute deterministic randomness.
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        let mut sample = || {
+            source.fill_nonce(&mut bytes).map_err(|_| AuthError::Entropy)?;
+            Ok::<_, AuthError>(parse_scalar(&bytes[..]).map(Zeroizing::new))
+        };
+        for _ in 0..4 {
+            let Some(rand) = sample()? else { continue };
+            let Some(mask) = sample()? else { continue };
+            if *rand == *mask {
+                return Err(AuthError::Entropy);
             }
-        };
-        let pwe = fcg
-            .element_from_octets(&self.config.pwe)?
-            .ok_or_else(|| format_err!("Could not unwrap PWE"))?;
-        let element = fcg.inverse_op(fcg.scalar_op(&mask, &pwe)?)?;
-        Ok((
-            rand.to_be_vec(fcg.scalar_size()?),
-            Commit { scalar, element }.serialize(&self.config)?,
-        ))
-    }
-
-    fn send_first_commit(
-        &self,
-        sink: &mut SaeUpdateSink,
-    ) -> Result<(Vec<u8>, SerializedCommit), RejectReason> {
-        let (rand, commit) = self.commit()?;
-        let group_id = (self.config.fcg)()?.group_id();
-        sink.push(SaeUpdate::SendFrame(write_commit(
-            group_id,
-            &commit.scalar[..],
-            &commit.element[..],
-            &[],
-            self.config.params.pwe_method,
-        )));
-        sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
-        Ok((rand, commit))
-    }
-
-    fn handle_commit(
-        &self,
-        sink: &mut SaeUpdateSink,
-        commit_msg: &CommitMsg<'_>,
-    ) -> Result<(Vec<u8>, SerializedCommit, SerializedCommit, Kck, Key), RejectReason> {
-        let (serialized_rand, serialized_commit) = self.commit()?;
-        let commit = serialized_commit.deserialize(&self.config)?;
-        let rand = Bignum::new_from_slice(&serialized_rand[..])?;
-        let (peer_commit, kck, key) = match process_commit(
-            &self.config,
-            &rand,
-            &commit,
-            &commit_msg.scalar[..],
-            &commit_msg.element[..],
-        )? {
-            FrameResult::Proceed(res) => res,
-            // If we drop the first frame, reject the authentication immediately.
-            FrameResult::Drop => return Err(RejectReason::AuthFailed),
-        };
-        let peer_commit = peer_commit.serialize(&self.config)?;
-        let confirm = compute_confirm(&self.config, &kck, 1, &serialized_commit, &peer_commit)?;
-        // We do not send our own commit message unless we process the peer's successfully.
-        let group_id = (self.config.fcg)()?.group_id();
-        sink.push(SaeUpdate::SendFrame(write_commit(
-            group_id,
-            &serialized_commit.scalar[..],
-            &serialized_commit.element[..],
-            &[],
-            self.config.params.pwe_method,
-        )));
-        sink.push(SaeUpdate::SendFrame(write_confirm(1, &confirm[..])));
-        sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
-        Ok((serialized_rand, serialized_commit, peer_commit, kck, key))
+            let scalar = *rand + *mask;
+            if scalar == Scalar::ZERO || scalar == Scalar::ONE {
+                continue;
+            }
+            let element = Group.inverse_op(Group.scalar_op(&mask, &config.pwe));
+            let commit = SerializedCommit {
+                scalar: scalar.to_bytes().into(),
+                element: Group.element_to_octets(&element),
+            };
+            return Ok(SaeCommitted {
+                config,
+                rand,
+                commit,
+                sync: 0,
+                anti_clogging_token: ArrayVec::new(),
+            });
+        }
+        Err(AuthError::Entropy)
     }
 }
 
 /// IEEE 802.11-2016 12.4.8.6.4
-impl<E> SaeCommitted<E> {
+impl SaeCommitted {
+    fn send_first_commit(&self, sink: &mut SaeUpdateSink) {
+        sink.push(SaeUpdate::SendFrame(write_commit(
+            Group.group_id(),
+            &self.commit.scalar,
+            &self.commit.element,
+            &self.anti_clogging_token,
+            self.config.pwe_method,
+        )));
+        sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
+    }
+
     fn handle_commit(
-        &self,
+        &mut self,
         sink: &mut SaeUpdateSink,
         commit_msg: &CommitMsg<'_>,
+        first: bool,
     ) -> Result<FrameResult<(SerializedCommit, Kck, Key)>, RejectReason> {
-        if &commit_msg.scalar[..] == &self.commit.scalar[..]
-            && &commit_msg.element[..] == &self.commit.element[..]
-        {
-            // This is a reflection attack.
-            sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
+        if commit_msg.scalar == self.commit.scalar && commit_msg.element == self.commit.element {
+            // Reflections must not advance state or reset the timer indefinitely.
+            if !first {
+                check_sync(self.sync)?;
+                self.sync += 1;
+                sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
+            }
             return Ok(FrameResult::Drop);
         }
         let (peer_commit, kck, key) = match process_commit(
             &self.config,
-            &Bignum::new_from_slice(&self.rand[..])?,
-            &self.commit.deserialize(&self.config)?,
-            &commit_msg.scalar[..],
-            &commit_msg.element[..],
-        )? {
+            &self.rand,
+            &self.commit,
+            commit_msg.scalar,
+            commit_msg.element,
+        ) {
             FrameResult::Proceed(res) => res,
-            // IEEE doesn't specify that we do anything in this case. It might make sense to reset
-            // the retransmission timer, but we stick with the spec.
             FrameResult::Drop => return Ok(FrameResult::Drop),
         };
-        let peer_commit = peer_commit.serialize(&self.config)?;
-        let confirm = compute_confirm(&self.config, &kck, 1, &self.commit, &peer_commit)?;
-        sink.push(SaeUpdate::SendFrame(write_confirm(1, &confirm[..])));
+        let confirm = compute_confirm(&kck, 1, &self.commit, &peer_commit);
+        if first {
+            // We do not send our own commit unless we process the peer's successfully.
+            sink.push(SaeUpdate::SendFrame(write_commit(
+                Group.group_id(),
+                &self.commit.scalar,
+                &self.commit.element,
+                &[],
+                self.config.pwe_method,
+            )));
+        }
+        sink.push(SaeUpdate::SendFrame(write_confirm(1, &confirm)));
         sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
         Ok(FrameResult::Proceed((peer_commit, kck, key)))
     }
 
     fn resend_last_frame(&mut self, sink: &mut SaeUpdateSink) -> Result<(), RejectReason> {
-        check_sync(&self.sync)?;
+        check_sync(self.sync)?;
         self.sync += 1;
-        // We resend our last commit.
-        let group_id = (self.config.fcg)()?.group_id();
-        sink.push(SaeUpdate::SendFrame(write_commit(
-            group_id,
-            &self.commit.scalar[..],
-            &self.commit.element[..],
-            &self.anti_clogging_token[..],
-            self.config.params.pwe_method,
-        )));
-        sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
+        self.send_first_commit(sink);
         Ok(())
     }
 
@@ -335,7 +255,13 @@ impl<E> SaeCommitted<E> {
         sink: &mut SaeUpdateSink,
         act_msg: &AntiCloggingTokenMsg<'_>,
     ) -> Result<(), RejectReason> {
-        self.anti_clogging_token = act_msg.anti_clogging_token.to_vec();
+        let Ok(token) = token(act_msg.anti_clogging_token, self.config.pwe_method) else {
+            return Ok(());
+        };
+        self.anti_clogging_token.clear();
+        self.anti_clogging_token
+            .try_extend_from_slice(token)
+            .map_err(|_| RejectReason::AuthFailed)?;
         self.resend_last_frame(sink)
     }
 
@@ -346,38 +272,34 @@ impl<E> SaeCommitted<E> {
     ) -> Result<(), RejectReason> {
         match timeout {
             Timeout::Retransmission => self.resend_last_frame(sink),
-            Timeout::KeyExpiration => {
-                Err(format_err!("Unexpected key expiration timout before PMKSA established.")
-                    .into())
-            }
+            Timeout::KeyExpiration => Err(RejectReason::KeyExpiration),
         }
     }
 }
 
 /// IEEE 802.11-2016 12.4.8.6.5
-impl<E> SaeConfirmed<E> {
+impl SaeConfirmed {
     fn handle_commit(
         &mut self,
         sink: &mut SaeUpdateSink,
         _commit_msg: &CommitMsg<'_>,
     ) -> Result<(), RejectReason> {
         // The peer did not receive our previous commit or confirm.
-        check_sync(&self.sync)?;
+        check_sync(self.sync)?;
         // IEEE Std 802.11 does *not* specify that we verify the peer sent the same commit. We just
         // assume this to be the case.
         self.sync += 1;
         self.sc += 1;
-        let confirm =
-            compute_confirm(&self.config, &self.kck, self.sc, &self.commit, &self.peer_commit)?;
-        let group_id = (self.config.fcg)()?.group_id();
+        let confirm = compute_confirm(&self.kck, self.sc, &self.commit, &self.peer_commit);
+        let group_id = Group.group_id();
         sink.push(SaeUpdate::SendFrame(write_commit(
             group_id,
-            &self.commit.scalar[..],
-            &self.commit.element[..],
+            &self.commit.scalar,
+            &self.commit.element,
             &[],
-            self.config.params.pwe_method,
+            self.pwe_method,
         )));
-        sink.push(SaeUpdate::SendFrame(write_confirm(self.sc, &confirm[..])));
+        sink.push(SaeUpdate::SendFrame(write_confirm(self.sc, &confirm)));
         sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
         Ok(())
     }
@@ -387,20 +309,15 @@ impl<E> SaeConfirmed<E> {
         sink: &mut SaeUpdateSink,
         confirm_msg: &ConfirmMsg<'_>,
     ) -> Result<FrameResult<()>, RejectReason> {
-        let verifier = compute_confirm(
-            &self.config,
-            &self.kck,
-            confirm_msg.send_confirm,
-            &self.peer_commit,
-            &self.commit,
-        )?;
-        if confirm_msg.confirm == &verifier[..] {
+        let verifier =
+            compute_confirm(&self.kck, confirm_msg.send_confirm, &self.peer_commit, &self.commit);
+        if bool::from(confirm_msg.confirm.ct_eq(&verifier[..])) {
             sink.push(SaeUpdate::CancelTimeout(Timeout::Retransmission));
             sink.push(SaeUpdate::ResetTimeout(Timeout::KeyExpiration));
             self.rc = confirm_msg.send_confirm;
             // We use u16::MAX where IEEE specifies 2^16 - 1.
             self.sc = u16::MAX;
-            sink.push(SaeUpdate::Success(self.key.clone()));
+            sink.push(SaeUpdate::Success(self.key.take().ok_or(RejectReason::AuthFailed)?));
             Ok(FrameResult::Proceed(()))
         } else {
             Ok(FrameResult::Drop)
@@ -415,71 +332,12 @@ impl<E> SaeConfirmed<E> {
         match timeout {
             Timeout::Retransmission => {
                 // Resend our confirm message.
-                check_sync(&self.sync)?;
+                check_sync(self.sync)?;
                 self.sync += 1;
                 self.sc += 1;
-                let confirm = compute_confirm(
-                    &self.config,
-                    &self.kck,
-                    self.sc,
-                    &self.commit,
-                    &self.peer_commit,
-                )?;
-                sink.push(SaeUpdate::SendFrame(write_confirm(self.sc, &confirm[..])));
+                let confirm = compute_confirm(&self.kck, self.sc, &self.commit, &self.peer_commit);
+                sink.push(SaeUpdate::SendFrame(write_confirm(self.sc, &confirm)));
                 sink.push(SaeUpdate::ResetTimeout(Timeout::Retransmission));
-                Ok(())
-            }
-            Timeout::KeyExpiration => {
-                Err(format_err!("Unexpected key expiration timout before PMKSA established.")
-                    .into())
-            }
-        }
-    }
-}
-
-/// IEEE 802.11-2016 12.4.8.6.6
-impl<E> SaeAccepted<E> {
-    // This function does not return a FrameResult because there is no state transition in the
-    // successful case.
-    fn handle_confirm(
-        &mut self,
-        sink: &mut SaeUpdateSink,
-        confirm_msg: &ConfirmMsg<'_>,
-    ) -> Result<(), RejectReason> {
-        check_sync(&self.0.sync)?;
-        // We use u16::MAX where IEEE specifies 2^16 - 1.
-        if confirm_msg.send_confirm <= self.0.rc || confirm_msg.send_confirm == u16::MAX {
-            return Ok(());
-        }
-        // If we fail to verify, the message is dropped silently.
-        if let Ok(verifier) = compute_confirm(
-            &self.0.config,
-            &self.0.kck,
-            confirm_msg.send_confirm,
-            &self.0.peer_commit,
-            &self.0.commit,
-        ) {
-            if verifier == &confirm_msg.confirm[..] {
-                self.0.rc = confirm_msg.send_confirm;
-                self.0.sync += 1;
-                let confirm = compute_confirm(
-                    &self.0.config,
-                    &self.0.kck,
-                    self.0.sc,
-                    &self.0.commit,
-                    &self.0.peer_commit,
-                )?;
-                sink.push(SaeUpdate::SendFrame(write_confirm(self.0.sc, &confirm[..])));
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_timeout(&mut self, timeout: Timeout) -> Result<(), RejectReason> {
-        match timeout {
-            Timeout::Retransmission => {
-                // This is weird, but probably shouldn't kill our PMKSA.
-                error!("Unexpected retransmission timeout after completed SAE handshake.");
                 Ok(())
             }
             Timeout::KeyExpiration => Err(RejectReason::KeyExpiration),
@@ -487,207 +345,173 @@ impl<E> SaeAccepted<E> {
     }
 }
 
-impl<E> SaeHandshakeState<E> {
+/// IEEE 802.11-2016 12.4.8.6.6
+impl SaeAccepted {
+    // This function does not return a FrameResult because there is no state transition in the
+    // successful case.
+    fn handle_confirm(
+        &mut self,
+        sink: &mut SaeUpdateSink,
+        confirm_msg: &ConfirmMsg<'_>,
+    ) -> Result<(), RejectReason> {
+        check_sync(self.0.sync)?;
+        // We use u16::MAX where IEEE specifies 2^16 - 1.
+        if confirm_msg.send_confirm <= self.0.rc || confirm_msg.send_confirm == u16::MAX {
+            return Ok(());
+        }
+        // If we fail to verify, the message is dropped silently.
+        let verifier = compute_confirm(
+            &self.0.kck,
+            confirm_msg.send_confirm,
+            &self.0.peer_commit,
+            &self.0.commit,
+        );
+        if bool::from(confirm_msg.confirm.ct_eq(&verifier[..])) {
+            self.0.rc = confirm_msg.send_confirm;
+            self.0.sync += 1;
+            let confirm =
+                compute_confirm(&self.0.kck, self.0.sc, &self.0.commit, &self.0.peer_commit);
+            sink.push(SaeUpdate::SendFrame(write_confirm(self.0.sc, &confirm)));
+        }
+        Ok(())
+    }
+
+    fn handle_timeout(&mut self, timeout: Timeout) -> Result<(), RejectReason> {
+        match timeout {
+            Timeout::Retransmission => Ok(()),
+            Timeout::KeyExpiration => Err(RejectReason::KeyExpiration),
+        }
+    }
+}
+
+impl SaeHandshakeState {
+    // Fuchsia's StateMachine owns the old state during a transition.
+    // A failed exchange is terminal and holds no key material.
+    fn replace_state(&mut self, f: impl FnOnce(Self) -> Self) {
+        *self = f(core::mem::replace(self, Self::SaeFailed));
+    }
+
+    fn failed(sink: &mut SaeUpdateSink, reject: RejectReason) -> Self {
+        sink.push(SaeUpdate::Reject(reject));
+        Self::SaeFailed
+    }
+
     fn initiate_sae(self, sink: &mut SaeUpdateSink) -> Self {
         match self {
-            SaeHandshakeState::SaeNew(state) => match state.send_first_commit(sink) {
-                Ok((rand, commit)) => {
-                    let (transition, state) = state.release_data();
-                    transition
-                        .to(SaeCommitted {
-                            config: state.config,
-                            rand,
-                            commit,
-                            sync: 0,
-                            anti_clogging_token: vec![],
-                        })
-                        .into()
-                }
-                Err(reject) => {
-                    sink.push(SaeUpdate::Reject(reject));
-                    state.transition_to(SaeFailed).into()
-                }
-            },
-            _ => {
-                error!("Unexpected call to initiate_sae");
-                self
+            Self::SaeNew(state) => {
+                state.send_first_commit(sink);
+                Self::SaeCommitted(state)
             }
+            _ => self,
         }
     }
 
     fn handle_commit(self, sink: &mut SaeUpdateSink, commit_msg: &CommitMsg<'_>) -> Self {
+        let first = matches!(self, Self::SaeNew(_));
         match self {
-            SaeHandshakeState::SaeNew(state) => {
-                match state.handle_commit(sink, commit_msg) {
-                    Ok((_rand, commit, peer_commit, kck, key)) => {
-                        let (transition, state) = state.release_data();
-                        transition
-                            .to(SaeConfirmed {
-                                config: state.config,
-                                commit,
-                                peer_commit,
-                                kck,
-                                key,
-                                sc: 1,
-                                rc: 0,
-                                sync: 0,
-                            })
-                            .into()
+            Self::SaeNew(mut state) | Self::SaeCommitted(mut state) => {
+                match state.handle_commit(sink, commit_msg, first) {
+                    Ok(FrameResult::Proceed((peer_commit, kck, key))) => {
+                        let confirmed = SaeConfirmed {
+                            pwe_method: state.config.pwe_method,
+                            commit: state.commit,
+                            peer_commit,
+                            kck,
+                            key: Some(key),
+                            sc: 1,
+                            rc: 0,
+                            sync: state.sync,
+                        };
+                        Self::SaeConfirmed(confirmed)
                     }
                     // We always reject the authentication if the first commit is invalid.
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
+                    Ok(FrameResult::Drop) if first => Self::failed(sink, RejectReason::AuthFailed),
+                    Ok(FrameResult::Drop) => Self::SaeCommitted(state),
+                    Err(reject) => Self::failed(sink, reject),
                 }
             }
-            SaeHandshakeState::SaeCommitted(state) => match state.handle_commit(sink, commit_msg) {
-                Ok(FrameResult::Proceed((peer_commit, kck, key))) => {
-                    let (transition, committed) = state.release_data();
-                    let confirmed = SaeConfirmed {
-                        config: committed.config,
-                        commit: committed.commit,
-                        peer_commit,
-                        kck,
-                        key,
-                        sc: 1,
-                        rc: 0,
-                        sync: committed.sync,
-                    };
-                    transition.to(confirmed).into()
-                }
-                Ok(FrameResult::Drop) => state.into(),
-                Err(reject) => {
-                    sink.push(SaeUpdate::Reject(reject));
-                    state.transition_to(SaeFailed).into()
-                }
+            Self::SaeConfirmed(mut state) => match state.handle_commit(sink, commit_msg) {
+                Ok(()) => Self::SaeConfirmed(state),
+                Err(reject) => Self::failed(sink, reject),
             },
-            SaeHandshakeState::SaeConfirmed(mut state) => {
-                match state.handle_commit(sink, commit_msg) {
-                    Ok(()) => state.into(),
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            _ => {
-                warn!("Unexpected SAE commit received");
-                self
-            }
+            _ => self,
         }
     }
 
     fn handle_confirm(self, sink: &mut SaeUpdateSink, confirm_msg: &ConfirmMsg<'_>) -> Self {
         match self {
-            SaeHandshakeState::SaeCommitted(mut state) => {
-                match state.handle_confirm(sink, confirm_msg) {
-                    Ok(()) => state.into(),
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            SaeHandshakeState::SaeConfirmed(mut state) => {
-                match state.handle_confirm(sink, confirm_msg) {
-                    Ok(FrameResult::Proceed(())) => {
-                        let (transition, state) = state.release_data();
-                        transition.to(SaeAccepted(state)).into()
-                    }
-                    Ok(FrameResult::Drop) => state.into(),
-                    Err(e) => {
-                        sink.push(SaeUpdate::Reject(e.into()));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            SaeHandshakeState::SaeAccepted(mut state) => {
-                match state.handle_confirm(sink, confirm_msg) {
-                    Ok(()) => state.into(),
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            _ => {
-                warn!("Unexpected SAE confirm received");
-                self
-            }
+            Self::SaeCommitted(mut state) => match state.handle_confirm(sink, confirm_msg) {
+                Ok(()) => Self::SaeCommitted(state),
+                Err(reject) => Self::failed(sink, reject),
+            },
+            Self::SaeConfirmed(mut state) => match state.handle_confirm(sink, confirm_msg) {
+                Ok(FrameResult::Proceed(())) => Self::SaeAccepted(SaeAccepted(state)),
+                Ok(FrameResult::Drop) => Self::SaeConfirmed(state),
+                Err(reject) => Self::failed(sink, reject),
+            },
+            Self::SaeAccepted(mut state) => match state.handle_confirm(sink, confirm_msg) {
+                Ok(()) => Self::SaeAccepted(state),
+                Err(reject) => Self::failed(sink, reject),
+            },
+            _ => self,
         }
     }
 
     fn handle_anti_clogging_token(
-        self,
+        mut self,
         sink: &mut SaeUpdateSink,
         act_msg: &AntiCloggingTokenMsg<'_>,
     ) -> Self {
-        match self {
-            SaeHandshakeState::SaeCommitted(mut state) => {
-                match state.handle_anti_clogging_token(sink, act_msg) {
-                    Ok(()) => state.into(),
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            _ => {
-                error!("Unexpected anti clogging token received");
-                self
-            }
+        if let Self::SaeCommitted(state) = &mut self
+            && let Err(reject) = state.handle_anti_clogging_token(sink, act_msg)
+        {
+            return Self::failed(sink, reject);
         }
+        self
     }
 
-    fn handle_timeout(self, sink: &mut SaeUpdateSink, timeout: Timeout) -> Self {
-        match self {
-            SaeHandshakeState::SaeCommitted(mut state) => {
-                match state.handle_timeout(sink, timeout) {
-                    Ok(()) => state.into(),
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            SaeHandshakeState::SaeConfirmed(mut state) => {
-                match state.handle_timeout(sink, timeout) {
-                    Ok(()) => state.into(),
-                    Err(reject) => {
-                        sink.push(SaeUpdate::Reject(reject));
-                        state.transition_to(SaeFailed).into()
-                    }
-                }
-            }
-            SaeHandshakeState::SaeAccepted(mut state) => match state.handle_timeout(timeout) {
-                Ok(()) => state.into(),
-                Err(reject) => {
-                    sink.push(SaeUpdate::Reject(reject));
-                    state.transition_to(SaeFailed).into()
-                }
-            },
-            _ => {
-                error!("Unexpected SAE timeout triggered");
-                self
-            }
+    fn handle_timeout(mut self, sink: &mut SaeUpdateSink, timeout: Timeout) -> Self {
+        let result = match &mut self {
+            Self::SaeCommitted(state) => state.handle_timeout(sink, timeout),
+            Self::SaeConfirmed(state) => state.handle_timeout(sink, timeout),
+            Self::SaeAccepted(state) => state.handle_timeout(timeout),
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => self,
+            Err(reject) => Self::failed(sink, reject),
         }
     }
 }
 
-pub struct SaeHandshakeImpl<E>(StateMachine<SaeHandshakeState<E>>);
+pub struct SaeHandshakeImpl(SaeHandshakeState, [u8; 16]);
 
-impl<E> SaeHandshakeImpl<E> {
-    pub fn new(fcg_constructor: FcgConstructor<E>, params: SaeParameters) -> Result<Self, Error> {
-        let fcg = fcg_constructor()?;
-        let pwe = fcg.element_to_octets(&fcg.generate_pwe(&params)?)?;
-        Ok(Self(StateMachine::new(SaeHandshakeState::from(State::new(SaeNew {
-            config: SaeConfiguration { fcg: fcg_constructor, params, pwe },
-        })))))
+impl SaeHandshakeImpl {
+    pub fn new(
+        params: SaeParameters<'_>,
+        source: &mut impl NonceSource,
+    ) -> Result<Self, AuthError> {
+        let pwe = Group.generate_pwe(&params)?;
+        let config = SaeConfiguration { pwe_method: params.pwe_method, pwe };
+        let state = SaeNew::commit(config, source)?;
+        // Public commit material distinguishes timer tokens across live attempts.
+        let mut exchange = [0; 16];
+        exchange.copy_from_slice(&state.commit.scalar[..16]);
+        Ok(Self(SaeHandshakeState::SaeNew(state), exchange))
+    }
+
+    pub fn exchange_id(&self) -> [u8; 16] {
+        self.1
+    }
+
+    pub fn reject(&mut self, sink: &mut SaeUpdateSink, reason: RejectReason) {
+        if !matches!(self.0, SaeHandshakeState::SaeFailed) {
+            self.0 = SaeHandshakeState::failed(sink, reason);
+        }
     }
 }
 
-impl<E> SaeHandshake for SaeHandshakeImpl<E> {
+impl SaeHandshake for SaeHandshakeImpl {
     fn initiate_sae(&mut self, sink: &mut SaeUpdateSink) {
         self.0.replace_state(|state| state.initiate_sae(sink));
     }
@@ -715,104 +539,74 @@ impl<E> SaeHandshake for SaeHandshakeImpl<E> {
 
 // Most testing is done in sae/mod.rs, so we only test internal functions here.
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
-    use crate::boringssl::{Bignum, EcGroupId};
-    use crate::ecc;
-    use crate::hmac_utils::HmacUtilsImpl;
-    use crate::sae::PweMethod;
-    use assert_matches::assert_matches;
+    use crate::wlan_fcg_crypto::sae::MacAddr;
+    use alloc::{vec, vec::Vec};
     use hex::FromHex;
-    use ieee80211::{MacAddr, Ssid};
-    use mundane::hash::Sha256;
-    use std::convert::TryFrom;
-    use std::sync::LazyLock;
 
     // IEEE Std 802.11-18/1104r0: "New Test Vectors for SAE" provides all of these values.
     // TEST_PWD is slightly modified by concatenating the password identifier field; IEEE Std
     // 802.11-2020 specifies that a password identifier may not be used with PWE generation by
     // looping.
-    static TEST_STA_A: LazyLock<MacAddr> =
-        LazyLock::new(|| MacAddr::from([0x82, 0x7b, 0x91, 0x9d, 0xd4, 0xb9]));
-    static TEST_STA_B: LazyLock<MacAddr> =
-        LazyLock::new(|| MacAddr::from([0x1e, 0xec, 0x49, 0xea, 0x64, 0x88]));
+    const TEST_STA_A: MacAddr = [0x82, 0x7b, 0x91, 0x9d, 0xd4, 0xb9];
+    const TEST_STA_B: MacAddr = [0x1e, 0xec, 0x49, 0xea, 0x64, 0x88];
 
-    const TEST_GROUP: EcGroupId = EcGroupId::P256;
-    const TEST_SSID: &'static str = "SSID in from 802.11-18/r1104r0";
-    const TEST_PWD: &'static str = "mekmitasdigoatpsk4internet";
-    const TEST_RAND_A: &'static str =
-        "a906f61e4d3a5d4eb2965ff34cf917dd044445c878c17ca5d5b93786da9f83cf";
-    const TEST_SCALAR_A: &'static str =
-        "eb3bab1964e4a0ab05925ddf3339519138bc65d6cdc0f813dd6fd4344eb4bfe4";
-    const TEST_ELEMENT_A: &'static str = "4b5c21597658f4e3eddfb4b99f25b4d6540f32ff1fd5c530c60a794448610bc6de3d92bdbbd47d935980ca6cf8988ab6630be6764c885ceb9793970f695217ee";
-    const TEST_CONFIRM_A: &'static str =
-        "12d9d5c78c500526d36c41dbc56aedf2914cedddd7cad4a58c48f83dbde9fc77";
-    const TEST_RAND_B: &'static str =
-        "a47d07bbd3d1b618b325dfde02413a450a90fd1ee1ac35f4d3856cc9cb77128c";
-    const TEST_SCALAR_B: &'static str =
-        "5564f045b2ea1e566cf1dd741f70d9be35d2df5b9a5502946ee03cf8dae27e1e";
-    const TEST_ELEMENT_B: &'static str = "05b8430eb7a99e24877ce69baf3dc580e309633d6b385f83ee1c3ec3591f1a5393c06e805ddceb2fde50930dd7cfebb987c6ff9666af164eb5184d8e6662ed6a";
-    const TEST_CONFIRM_B: &'static str =
-        "02871cf906898b8060ec184143be77b8c08a8019b13eb6d0aef0d8383dfac2fd";
-    const KEY_PMK: &'static str =
-        "7aead86fba4c3221fc437f5f14d70d854ea5d5aac1690116793081eda4d557c5";
-    const KEY_KCK: &'static str =
-        "599d6f1e27548be8499dceed2feccf94818ce1c79f1b4eb3d6a53228a09bf3ed";
-    const KEY_PMKID: &'static str = "40a09b6017cebf0072843b5352aa2b4f";
+    const TEST_SSID: &str = "SSID in from 802.11-18/r1104r0";
+    const TEST_PWD: &str = "mekmitasdigoatpsk4internet";
+    const TEST_RAND_A: &str = "a906f61e4d3a5d4eb2965ff34cf917dd044445c878c17ca5d5b93786da9f83cf";
+    const TEST_SCALAR_A: &str = "eb3bab1964e4a0ab05925ddf3339519138bc65d6cdc0f813dd6fd4344eb4bfe4";
+    const TEST_ELEMENT_A: &str = "4b5c21597658f4e3eddfb4b99f25b4d6540f32ff1fd5c530c60a794448610bc6de3d92bdbbd47d935980ca6cf8988ab6630be6764c885ceb9793970f695217ee";
+    const TEST_CONFIRM_A: &str = "12d9d5c78c500526d36c41dbc56aedf2914cedddd7cad4a58c48f83dbde9fc77";
+    const TEST_RAND_B: &str = "a47d07bbd3d1b618b325dfde02413a450a90fd1ee1ac35f4d3856cc9cb77128c";
+    const TEST_SCALAR_B: &str = "5564f045b2ea1e566cf1dd741f70d9be35d2df5b9a5502946ee03cf8dae27e1e";
+    const TEST_ELEMENT_B: &str = "05b8430eb7a99e24877ce69baf3dc580e309633d6b385f83ee1c3ec3591f1a5393c06e805ddceb2fde50930dd7cfebb987c6ff9666af164eb5184d8e6662ed6a";
+    const TEST_CONFIRM_B: &str = "02871cf906898b8060ec184143be77b8c08a8019b13eb6d0aef0d8383dfac2fd";
+    const KEY_PMK: &str = "7aead86fba4c3221fc437f5f14d70d854ea5d5aac1690116793081eda4d557c5";
+    const KEY_KCK: &str = "599d6f1e27548be8499dceed2feccf94818ce1c79f1b4eb3d6a53228a09bf3ed";
+    const KEY_PMKID: &str = "40a09b6017cebf0072843b5352aa2b4f";
 
-    fn make_ecc_config() -> SaeConfiguration<<ecc::Group as FiniteCyclicGroup>::Element> {
+    fn make_ecc_config() -> SaeConfiguration {
         let params = SaeParameters {
-            hmac: Box::new(HmacUtilsImpl::<Sha256>::new()),
             pwe_method: PweMethod::Loop,
-            ssid: Ssid::try_from(TEST_SSID).unwrap(),
-            password: Vec::from(TEST_PWD),
-            password_id: None, // Cannot be used with PweMethod::Loop
-            sta_a_mac: *TEST_STA_A,
-            sta_b_mac: *TEST_STA_B,
+            ssid: TEST_SSID.as_bytes(),
+            password: TEST_PWD.as_bytes(),
+            password_id: None,
+            sta_a_mac: TEST_STA_A,
+            sta_b_mac: TEST_STA_B,
         };
-        let fcg_constructor = Box::new(|| {
-            ecc::Group::new(TEST_GROUP).map(|group| {
-                Box::new(group)
-                    as Box<
-                        dyn FiniteCyclicGroup<Element = <ecc::Group as FiniteCyclicGroup>::Element>,
-                    >
-            })
-        });
-        let fcg = (fcg_constructor)().unwrap();
-        let pwe = fcg.element_to_octets(&fcg.generate_pwe(&params).unwrap()).unwrap();
-        SaeConfiguration { fcg: fcg_constructor, params, pwe }
+        SaeConfiguration { pwe_method: PweMethod::Loop, pwe: Group.generate_pwe(&params).unwrap() }
     }
 
-    fn make_commit<E>(config: &SaeConfiguration<E>, scalar: &str, element: &str) -> Commit<E> {
-        let scalar = Bignum::new_from_slice(&Vec::from_hex(scalar).unwrap()[..]).unwrap();
-        let element = (config.fcg)()
-            .unwrap()
-            .element_from_octets(&Vec::from_hex(element).unwrap()[..])
-            .unwrap()
-            .unwrap();
-        Commit { scalar, element }
+    fn make_commit(scalar: &str, element: &str) -> SerializedCommit {
+        SerializedCommit {
+            scalar: FromHex::from_hex(scalar).unwrap(),
+            element: FromHex::from_hex(element).unwrap(),
+        }
     }
 
     fn expected_kck() -> Kck {
-        Kck(Vec::from_hex(KEY_KCK).unwrap())
+        Zeroizing::new(FromHex::from_hex(KEY_KCK).unwrap())
     }
 
     fn expected_key() -> Key {
-        Key { pmk: Vec::from_hex(KEY_PMK).unwrap(), pmkid: Vec::from_hex(KEY_PMKID).unwrap() }
+        Key {
+            pmk: Zeroizing::new(FromHex::from_hex(KEY_PMK).unwrap()),
+            pmkid: FromHex::from_hex(KEY_PMKID).unwrap(),
+        }
     }
 
     #[test]
     fn process_commit_success_sta_a() {
         let config = make_ecc_config();
-        let commit_a = make_commit(&config, TEST_SCALAR_A, TEST_ELEMENT_A);
+        let commit_a = make_commit(TEST_SCALAR_A, TEST_ELEMENT_A);
 
-        let rand_a = Bignum::new_from_slice(&Vec::from_hex(TEST_RAND_A).unwrap()[..]).unwrap();
+        let rand_a = parse_scalar(&Vec::from_hex(TEST_RAND_A).unwrap()).unwrap();
         let scalar_b = Vec::from_hex(TEST_SCALAR_B).unwrap();
         let element_b = Vec::from_hex(TEST_ELEMENT_B).unwrap();
 
-        let result =
-            process_commit(&config, &rand_a, &commit_a, &scalar_b[..], &element_b[..]).unwrap();
-        let (_peer_commit_a, kck, key) = assert_matches!(result, FrameResult::Proceed(res) => res);
+        let result = process_commit(&config, &rand_a, &commit_a, &scalar_b[..], &element_b[..]);
+        let FrameResult::Proceed((_, kck, key)) = result else { panic!("invalid test commit") };
 
         assert_eq!(kck, expected_kck());
         assert_eq!(key, expected_key());
@@ -821,15 +615,14 @@ mod test {
     #[test]
     fn process_commit_success_sta_b() {
         let config = make_ecc_config();
-        let commit_b = make_commit(&config, TEST_SCALAR_B, TEST_ELEMENT_B);
+        let commit_b = make_commit(TEST_SCALAR_B, TEST_ELEMENT_B);
 
-        let rand_b = Bignum::new_from_slice(&Vec::from_hex(TEST_RAND_B).unwrap()[..]).unwrap();
+        let rand_b = parse_scalar(&Vec::from_hex(TEST_RAND_B).unwrap()).unwrap();
         let scalar_a = Vec::from_hex(TEST_SCALAR_A).unwrap();
         let element_a = Vec::from_hex(TEST_ELEMENT_A).unwrap();
 
-        let result =
-            process_commit(&config, &rand_b, &commit_b, &scalar_a[..], &element_a[..]).unwrap();
-        let (_peer_commit_b, kck, key) = assert_matches!(result, FrameResult::Proceed(res) => res);
+        let result = process_commit(&config, &rand_b, &commit_b, &scalar_a[..], &element_a[..]);
+        let FrameResult::Proceed((_, kck, key)) = result else { panic!("invalid test commit") };
 
         assert_eq!(kck, expected_kck());
         assert_eq!(key, expected_key());
@@ -838,33 +631,122 @@ mod test {
     #[test]
     fn process_commit_fails_bad_peer_element() {
         let config = make_ecc_config();
-        let commit_a = make_commit(&config, TEST_SCALAR_A, TEST_ELEMENT_A);
+        let commit_a = make_commit(TEST_SCALAR_A, TEST_ELEMENT_A);
 
-        let rand_a = Bignum::new_from_slice(&Vec::from_hex(TEST_RAND_A).unwrap()[..]).unwrap();
+        let rand_a = parse_scalar(&Vec::from_hex(TEST_RAND_A).unwrap()).unwrap();
         let scalar_b = Vec::from_hex(TEST_SCALAR_B).unwrap();
         let mut element_b = Vec::from_hex(TEST_ELEMENT_B).unwrap();
         element_b[0] += 1;
 
-        let result =
-            process_commit(&config, &rand_a, &commit_a, &scalar_b[..], &element_b[..]).unwrap();
-        assert_matches!(result, FrameResult::Drop);
+        let result = process_commit(&config, &rand_a, &commit_a, &scalar_b[..], &element_b[..]);
+        assert!(matches!(result, FrameResult::Drop));
+    }
+
+    fn p256_order() -> [u8; 32] {
+        FromHex::from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+            .unwrap()
+    }
+
+    fn padded_valid_scalar() -> Vec<u8> {
+        let mut scalar = vec![0u8];
+        scalar.extend_from_slice(&Vec::from_hex(TEST_SCALAR_B).unwrap());
+        scalar
+    }
+
+    #[test]
+    fn process_commit_fails_out_of_range_or_malformed_peer_scalar() {
+        let config = make_ecc_config();
+        let commit_a = make_commit(TEST_SCALAR_A, TEST_ELEMENT_A);
+        let rand_a = parse_scalar(&Vec::from_hex(TEST_RAND_A).unwrap()).unwrap();
+        let element_b = Vec::from_hex(TEST_ELEMENT_B).unwrap();
+        let mut order_plus_one = p256_order();
+        order_plus_one[31] += 1;
+        for bad_scalar in [
+            &[][..],
+            &[0; 31],
+            &padded_valid_scalar(),
+            &[0; 32],
+            &Scalar::ONE.to_bytes(),
+            &p256_order(),
+            &order_plus_one,
+            &[0xff; 32],
+        ] {
+            let result = process_commit(&config, &rand_a, &commit_a, bad_scalar, &element_b);
+            assert!(matches!(result, FrameResult::Drop));
+        }
+    }
+
+    #[test]
+    fn process_commit_accepts_boundary_valid_peer_scalars() {
+        let config = make_ecc_config();
+        let commit_a = make_commit(TEST_SCALAR_A, TEST_ELEMENT_A);
+        let rand_a = parse_scalar(&Vec::from_hex(TEST_RAND_A).unwrap()).unwrap();
+        let element_b = Vec::from_hex(TEST_ELEMENT_B).unwrap();
+        for valid_scalar in [Scalar::from(2u32), -Scalar::ONE] {
+            let result =
+                process_commit(&config, &rand_a, &commit_a, &valid_scalar.to_bytes(), &element_b);
+            assert!(matches!(result, FrameResult::Proceed(_)));
+        }
+    }
+
+    #[test]
+    fn process_commit_rejects_identity_secret() {
+        let config = make_ecc_config();
+        let commit_a = make_commit(TEST_SCALAR_A, TEST_ELEMENT_A);
+        let rand_a = parse_scalar(&Vec::from_hex(TEST_RAND_A).unwrap()).unwrap();
+        let scalar = Scalar::from(2u32);
+        let element = Group.inverse_op(Group.scalar_op(&scalar, &config.pwe));
+        let result = process_commit(
+            &config,
+            &rand_a,
+            &commit_a,
+            &scalar.to_bytes(),
+            &Group.element_to_octets(&element),
+        );
+        assert!(matches!(result, FrameResult::Drop));
+    }
+
+    #[test]
+    fn committed_drops_unreduced_reflected_scalar_plus_order() {
+        let config = make_ecc_config();
+        // Construct a valid local commit with small scalar = 5 (rand = 2, mask = 3) so that
+        // scalar + order < 2^256 still fits in 32 bytes while differing from commit.scalar.
+        let mut scalar = 1u32;
+        let state = SaeNew::commit(config, &mut |bytes: &mut [u8; 32]| {
+            scalar += 1;
+            *bytes = Scalar::from(scalar).to_bytes().into();
+            Ok(())
+        })
+        .unwrap();
+        let mut unreduced_scalar_bytes = p256_order();
+        unreduced_scalar_bytes[31] += 5;
+        assert_ne!(unreduced_scalar_bytes, state.commit.scalar);
+        let reflected_element = state.commit.element;
+        let forged_commit = CommitMsg {
+            group_id: 19,
+            scalar: &unreduced_scalar_bytes[..],
+            element: &reflected_element[..],
+            anti_clogging_token: None,
+        };
+        let mut handshake = SaeHandshakeImpl(SaeHandshakeState::SaeCommitted(state), [0; 16]);
+        let mut sink = SaeUpdateSink::new();
+        handshake.handle_commit(&mut sink, &forged_commit);
+        assert!(sink.is_empty());
+        assert!(matches!(handshake.0, SaeHandshakeState::SaeCommitted(_)));
     }
 
     #[test]
     fn test_compute_confirm() {
-        let config = make_ecc_config();
-        let commit_a =
-            make_commit(&config, TEST_SCALAR_A, TEST_ELEMENT_A).serialize(&config).unwrap();
-        let commit_b =
-            make_commit(&config, TEST_SCALAR_B, TEST_ELEMENT_B).serialize(&config).unwrap();
+        let commit_a = make_commit(TEST_SCALAR_A, TEST_ELEMENT_A);
+        let commit_b = make_commit(TEST_SCALAR_B, TEST_ELEMENT_B);
         let kck = expected_kck();
 
-        let confirm_a = compute_confirm(&config, &kck, 1, &commit_a, &commit_b).unwrap();
+        let confirm_a = compute_confirm(&kck, 1, &commit_a, &commit_b);
         let expected_confirm_a = Vec::from_hex(TEST_CONFIRM_A).unwrap();
-        assert_eq!(confirm_a, expected_confirm_a);
+        assert_eq!(&confirm_a[..], expected_confirm_a);
 
-        let confirm_b = compute_confirm(&config, &kck, 1, &commit_b, &commit_a).unwrap();
+        let confirm_b = compute_confirm(&kck, 1, &commit_b, &commit_a);
         let expected_confirm_b = Vec::from_hex(TEST_CONFIRM_B).unwrap();
-        assert_eq!(confirm_b, expected_confirm_b);
+        assert_eq!(&confirm_b[..], expected_confirm_b);
     }
 }

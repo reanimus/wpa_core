@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::Algorithm;
+use super::{Algorithm, Error};
 use crate::eapol::MIC_LEN;
 use hmac::{KeyInit as _, Mac as _};
 use zeroize::Zeroize;
@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 pub struct HmacSha1;
 
 impl Algorithm for HmacSha1 {
-    fn compute(&self, key: &[u8], data: &[u8]) -> [u8; MIC_LEN] {
+    fn compute(&self, key: &[u8], data: &[u8]) -> Result<[u8; MIC_LEN], Error> {
         let mut hmac =
             hmac::Hmac::<sha1::Sha1>::new_from_slice(key).expect("construct new HmacSha1");
         hmac.update(data);
@@ -18,7 +18,7 @@ impl Algorithm for HmacSha1 {
         let mut mic = [0; MIC_LEN];
         mic.copy_from_slice(&bytes[..MIC_LEN]);
         bytes.as_mut_slice().zeroize();
-        mic
+        Ok(mic)
     }
 }
 
@@ -30,7 +30,7 @@ mod tests {
 
     fn run_test_case(key: &[u8], data: &[u8], expected_hex: &str) {
         let hmac_sha1_128 = HmacSha1 {};
-        let result = hmac_sha1_128.compute(key, data);
+        let result = hmac_sha1_128.compute(key, data).unwrap();
 
         let expected = Vec::from_hex(expected_hex).unwrap();
         assert_eq!(&expected[..MIC_LEN], result);

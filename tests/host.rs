@@ -117,6 +117,17 @@ impl Driver {
         self.confirm();
     }
 
+    #[cfg(feature = "pmf")]
+    fn expect_igtk(&mut self, slot: u16, name: &str, ipn: &str) {
+        let (_, Action::InstallIgtk(key)) = self.core.pending().expect("pending") else {
+            panic!("expected IGTK")
+        };
+        assert_eq!(key.key_id, slot);
+        assert_eq!(key.ipn.as_slice(), self.fixture(ipn));
+        assert_eq!(key.bytes().as_slice(), self.fixture(name));
+        self.confirm();
+    }
+
     fn start_exchange(&mut self) {
         self.accept("m1");
         self.expect_tx("m2");
@@ -153,6 +164,10 @@ impl Driver {
             self.accept("group");
         }
         self.expect_key(KeyType::Group, 1, &self.fixture("gtk"), rsc);
+        #[cfg(feature = "pmf")]
+        if self.mode.requires_pmf() {
+            self.expect_igtk(4, "igtk", "ipn");
+        }
         if wpa1 {
             self.expect_tx("group_reply");
         }
@@ -164,6 +179,10 @@ impl Driver {
         self.accept("rekey");
         let rsc = vector("rotated_rsc").try_into().unwrap();
         self.expect_key(KeyType::Group, 2, &self.fixture("newgtk"), rsc);
+        #[cfg(feature = "pmf")]
+        if self.mode.requires_pmf() {
+            self.expect_igtk(5, "newigtk", "newipn");
+        }
         self.expect_tx("rekey_reply");
         assert!(self.core.ready());
     }
@@ -175,6 +194,12 @@ fn resign(mode: Mode, bytes: &mut [u8], replay: u64) {
     bytes[9..17].copy_from_slice(&replay.to_be_bytes());
     bytes[81..97].fill(0);
     let mic: [u8; 16] = match mode.cipher() {
+        #[cfg(feature = "pmf")]
+        Cipher::Ccmp128 if matches!(bytes[6] & 7, 0 | 3) => {
+            let mut mac = cmac::Cmac::<aes::Aes128>::new_from_slice(&ptk[..16]).unwrap();
+            mac.update(bytes);
+            mac.finalize().into_bytes().into()
+        }
         Cipher::Ccmp128 => {
             let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&ptk[..16]).unwrap();
             mac.update(bytes);
@@ -264,7 +289,13 @@ fn wrong_credential_does_not_install() {
 mod lifecycle;
 #[path = "cases/malformed.rs"]
 mod malformed;
+#[cfg(feature = "pmf")]
+#[path = "cases/pmf.rs"]
+mod pmf;
 #[path = "cases/protocol.rs"]
 mod protocol;
 #[path = "cases/roaming.rs"]
 mod roaming;
+#[cfg(feature = "wpa3")]
+#[path = "cases/wpa3.rs"]
+mod wpa3;

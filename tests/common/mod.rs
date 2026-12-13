@@ -11,6 +11,13 @@ pub const MODES: [Mode; 4] = [
     Mode::Wpa2(Cipher::Tkip),
 ];
 
+pub fn psk_modes() -> impl Iterator<Item = Mode> {
+    let modes = MODES.into_iter();
+    #[cfg(feature = "pmf")]
+    let modes = modes.chain([Mode::Wpa2Pmf, Mode::Wpa2PmfSha256]);
+    modes
+}
+
 pub fn vector(name: &str) -> Vec<u8> {
     let value = include_str!("../vectors.txt")
         .lines()
@@ -27,6 +34,14 @@ pub fn prefix(mode: Mode) -> &'static str {
         Mode::Wpa1(Cipher::Tkip) => "wpa_tkip",
         Mode::Wpa1(Cipher::Ccmp128) => "wpa_ccmp",
         Mode::Wpa2(Cipher::Tkip) => "rsn_tkip",
+        #[cfg(feature = "pmf")]
+        Mode::Wpa2Pmf => "pmf",
+        #[cfg(feature = "pmf")]
+        Mode::Wpa2PmfSha256 => "psk256",
+        #[cfg(feature = "wpa3")]
+        Mode::Wpa3(wpa_core::PweMethod::Loop) => "sae",
+        #[cfg(feature = "wpa3")]
+        Mode::Wpa3(wpa_core::PweMethod::Direct) => "h2e",
     }
 }
 

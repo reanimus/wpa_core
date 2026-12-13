@@ -4,12 +4,13 @@
 
 use crate::KeyType;
 use crate::eapol::{self, KeyFrameBuf};
+use crate::key::exchange::compute_mic_from_buf;
 use crate::key::exchange::handshake::group_key::{Config, GroupKeyHandshakeFrame};
-use crate::key::exchange::{Key, compute_mic_from_buf};
 use crate::key::gtk::Gtk;
 use crate::rsna::{
     Dot11VerifiedKeyFrame, ProtectionType, SecAssocUpdate, UnverifiedKeyData, UpdateSink,
 };
+use crate::wlan_rsn::key_data::GroupKeys;
 use crate::wlan_rsn::{Error, key_data};
 use zerocopy::SplitByteSlice;
 use zeroize::Zeroizing;
@@ -58,11 +59,11 @@ impl Supplicant<'_> {
             Dot11VerifiedKeyFrame::WithoutMic(_) => return Err(Error::InvalidMic),
         };
 
-        // Construct the reply before publishing either update. The driver
+        // Construct the reply before publishing any updates. The driver
         // installs a new group key before sending the group acknowledgement.
-        let gtk = self.extract_key_data(&frame, key_data)?;
+        let keys = self.extract_key_data(&frame, key_data)?;
         let msg2 = self.create_message_2(&frame)?;
-        update_sink.push(SecAssocUpdate::Key(Key::Gtk(gtk)));
+        keys.install(update_sink);
         update_sink.push(SecAssocUpdate::TxEapolKeyFrame { frame: msg2, expect_response: false });
 
         Ok(())
@@ -72,27 +73,29 @@ impl Supplicant<'_> {
         &self,
         frame: &eapol::KeyFrameRx<B>,
         key_data: &[u8],
-    ) -> Result<Gtk, Error> {
-        let (key_id, bytes) = match self.cfg.protection.protection_type {
+    ) -> Result<GroupKeys, Error> {
+        let key_rsc = frame.key_frame_fields.key_rsc.get();
+        match self.cfg.protection.protection_type {
             ProtectionType::LegacyWpa1 => {
                 let key_id = u8::try_from(frame.key_frame_fields.key_info().legacy_wpa1_key_id())
                     .map_err(|_| Error::InvalidKeyDataContent)?;
-                (key_id, key_data)
+                let gtk =
+                    Gtk::from_bytes(key_data, self.cfg.protection.group_data, key_id, key_rsc)?;
+                Ok(GroupKeys {
+                    gtk,
+                    #[cfg(feature = "pmf")]
+                    igtk: None,
+                })
             }
-            ProtectionType::Rsne => {
-                let gtk = key_data::extract_gtk(
-                    key_data,
-                    self.cfg.protection,
-                    self.cfg.a_protection,
-                    KeyType::Group,
-                )?
-                .ok_or(Error::InvalidKeyDataContent)?;
-                (gtk.info.key_id(), gtk.gtk)
-            }
-        };
-
-        let key_rsc = frame.key_frame_fields.key_rsc.get();
-        Gtk::from_bytes(bytes, self.cfg.protection.group_data, key_id, key_rsc)
+            ProtectionType::Rsne => key_data::extract_key_data(
+                key_data,
+                self.cfg.protection,
+                self.cfg.a_protection,
+                KeyType::Group,
+                key_rsc,
+            )?
+            .ok_or(Error::InvalidKeyDataContent),
+        }
     }
 
     // IEEE Std 802.11-2016, 12.7.7.3

@@ -11,6 +11,8 @@ use crate::{Action, Association, Cipher, Disposition, Failure, KeyType, NonceSou
 use thiserror::Error;
 use zerocopy::SplitByteSlice;
 
+#[cfg(feature = "wpa3")]
+pub mod auth;
 mod integrity;
 pub mod key;
 mod key_data;
@@ -27,6 +29,7 @@ pub(crate) struct Supplicant {
 }
 
 /// Exact AP elements from the selected BSS, including their ID and length.
+#[derive(Clone)]
 pub struct ProtectionInfo {
     pub ie: [u8; 257],
     pub xe: [u8; 18],
@@ -45,27 +48,24 @@ impl ProtectionInfo {
 impl Supplicant {
     /// WPA personal supplicant which supports 4-Way- and Group-Key Handshakes.
     pub fn new_wpa_personal(association: Association) -> Self {
-        let Association {
-            mode: s_protection,
-            station: s_addr,
-            ap: a_addr,
-            pmk,
-            protection: a_protection,
-            negotiated_protection,
-        } = association;
-        let cfg = fourway::Config {
-            s_addr,
-            s_protection,
-            a_addr,
-            a_protection,
-            protection: negotiated_protection,
-        };
-        let esssa = EssSa::new(fourway::Fourway::new(cfg, pmk.key));
-        Supplicant { esssa, ssid: pmk.ssid }
+        let Association { ptksa, ssid } = association;
+        let esssa = EssSa::new(ptksa);
+        Supplicant { esssa, ssid }
+    }
+
+    #[cfg(feature = "wpa3")]
+    pub fn awaiting_pmk(&self) -> bool {
+        matches!(self.esssa.ptksa, crate::rsna::esssa::Ptksa::Uninitialized { .. })
+    }
+
+    #[cfg(feature = "wpa3")]
+    pub fn on_pmk_available(&mut self, pmk: &[u8; 32], pmkid: &[u8; 16]) -> &[u8] {
+        self.esssa.on_pmk_available(auth::driver_pmk(pmk, pmkid));
+        self.config().station_ies()
     }
 
     pub fn config(&self) -> &fourway::Config {
-        &self.esssa.ptksa.cfg
+        self.esssa.ptksa.config()
     }
 
     pub fn is_established(&self) -> bool {
@@ -76,6 +76,8 @@ impl Supplicant {
         match self.esssa.pending()? {
             Command::Tx(frame) => Some(Action::Transmit(frame)),
             Command::Key(key) => Some(Action::Install(key)),
+            #[cfg(feature = "pmf")]
+            Command::Igtk(index) => Some(Action::InstallIgtk(&self.esssa.igtksa[*index])),
         }
     }
 
@@ -214,3 +216,65 @@ macro_rules! rsn_ensure {
 }
 
 pub(crate) use rsn_ensure;
+
+#[cfg(all(test, feature = "wpa3"))]
+mod tests {
+    use super::*;
+    use crate::{DriverSae, Mode, PmksaCaching, PweMethod};
+
+    // f33 rsna::test_util::get_wpa3_4whs_msg1 sends no PMKID KDE.
+    fn get_wpa3_4whs_msg1(anonce: [u8; 32]) -> eapol::KeyFrameBuf {
+        let msg1 = eapol::KeyFrameTx::new(
+            eapol::ProtocolVersion::IEEE802DOT1X2004,
+            eapol::KeyFrameFields::new(
+                eapol::KeyDescriptor::IEEE802DOT11,
+                eapol::KeyInformation(0x0088),
+                16,
+                1,
+                anonce,
+                [0u8; 16],
+                0,
+            ),
+            &[],
+            eapol::MIC_LEN,
+        );
+        msg1.serialize().unwrap().finalize_without_mic().expect("failed to construct 4whs msg 1")
+    }
+
+    #[test]
+    fn supplicant_driver_sae_on_pmk_available() {
+        for caching in [PmksaCaching::Enabled, PmksaCaching::Disabled] {
+            let mode = Mode::Wpa3(PweMethod::Loop);
+            let driver =
+                DriverSae::new([2; 6], [4; 6], b"test", mode.station_ie(), None, caching).unwrap();
+            let mut supplicant = Supplicant::new_wpa_personal(driver.association);
+            let pmk = [0x11; 32];
+            let pmkid = [0x22; 16];
+            assert!(supplicant.awaiting_pmk());
+            supplicant.on_pmk_available(&pmk, &pmkid);
+            assert!(!supplicant.awaiting_pmk());
+
+            let anonce = [0xaa; 32];
+            let msg1 = get_wpa3_4whs_msg1(anonce);
+            let msg1_frame = eapol::KeyFrameRx::parse(eapol::MIC_LEN, &msg1[..]).unwrap();
+            let mut source = |nonce: &mut [u8; 32]| {
+                nonce.fill(0xbb);
+                Ok(())
+            };
+            assert_eq!(
+                supplicant.on_eapol_frame(msg1_frame, &mut source),
+                Ok(Disposition::Accepted)
+            );
+            let Some(Action::Transmit(msg2)) = supplicant.pending() else { panic!("missing M2") };
+            let msg2 = eapol::KeyFrameRx::parse(eapol::MIC_LEN, msg2).unwrap();
+            let raw_key_data = msg2.key_data;
+            let pmksa_caching_supported = caching == PmksaCaching::Enabled;
+            let expected_pmkids = if pmksa_caching_supported {
+                &[&[1, 0][..], &pmkid[..]].concat()[..]
+            } else {
+                &[][..]
+            };
+            assert_eq!(&raw_key_data[mode.station_ie().len()..], expected_pmkids);
+        }
+    }
+}

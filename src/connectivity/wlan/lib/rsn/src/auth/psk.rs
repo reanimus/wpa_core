@@ -21,14 +21,14 @@ fn for_derivation(passphrase: &[u8], ssid: &[u8]) -> Result<Pmk, ConfigError> {
     if !(8..=63).contains(&passphrase.len()) || !passphrase.iter().all(|b| (32..=126).contains(b)) {
         return Err(ConfigError::InvalidPassphrase);
     }
-    Ok(Pmk { key: Zeroizing::new([0; 32]), ssid: Some(Ssid::new(ssid)?) })
+    Ok(Pmk { ssid: Some(Ssid::new(ssid)?), ..Pmk::from_pmk(Zeroizing::new([0; 32])) })
 }
 
 pub fn compute(passphrase: &[u8], ssid: &[u8]) -> Result<Pmk, ConfigError> {
     let mut pmk = for_derivation(passphrase, ssid)?;
     // Compute PSK: IEEE Std 802.11-2016, J.4.1
     // PBKDF2-HMAC-SHA1 is required for PSK computation.
-    pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, ssid, ITERS, &mut pmk.key[..]);
+    pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, ssid, ITERS, &mut pmk.pmk[..]);
     Ok(pmk)
 }
 
@@ -43,7 +43,7 @@ pub fn compute_while(
     // its HMAC rounds here only when the caller needs bounded polling.
     let prf = HmacSha1::new_from_slice(passphrase).map_err(|_| ConfigError::InvalidPassphrase)?;
     let mut u = Zeroizing::new([0u8; 20]);
-    for (index, block) in (1u32..).zip(pmk.key.chunks_mut(20)) {
+    for (index, block) in (1u32..).zip(pmk.pmk.chunks_mut(20)) {
         for round in 0..ITERS {
             if round % 64 == 0 && !keep_going() {
                 return Err(ConfigError::Cancelled);
@@ -75,9 +75,9 @@ mod tests {
     fn assert_psk(password: &str, ssid: &str, expected: &str) {
         let psk = compute(password.as_bytes(), ssid.as_bytes()).expect("computing PSK failed");
         let expected = Vec::from_hex(expected).unwrap();
-        assert_eq!(&psk.key[..], &expected[..]);
+        assert_eq!(&psk.pmk[..], &expected[..]);
         let polled = compute_while(password.as_bytes(), ssid.as_bytes(), || true).unwrap();
-        assert_eq!(*polled.key, *psk.key);
+        assert_eq!(*polled.pmk, *psk.pmk);
     }
 
     // IEEE Std 802.11-2016, J.4.2, Test case 1

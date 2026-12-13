@@ -6,19 +6,25 @@ pub mod kde;
 
 use crate::KeyType;
 use crate::ie::{RSNXE, rsn::rsne};
+use crate::key::{exchange::Key, gtk::Gtk};
 use crate::rsna::{NegotiatedProtection, ProtectionType};
+use crate::rsna::{SecAssocUpdate, UpdateSink};
 use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
+#[cfg(feature = "pmf")]
+use crate::{Igtk, rsna::IgtkSupport};
 use nom::bytes::complete::take;
 use nom::{IResult, Needed, Parser};
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub enum Element<'a> {
-    Gtk(kde::Gtk<'a>),
+    Gtk(kde::Header, kde::Gtk<'a>),
+    #[cfg(feature = "pmf")]
+    Igtk(kde::Header, kde::Igtk<'a>),
     Rsne(&'a [u8]),
     Rsnxe(&'a [u8]),
     LegacyWpa1(&'a [u8]),
     Padding,
-    UnsupportedKde,
+    UnsupportedKde(kde::Header),
     UnsupportedIe,
 }
 
@@ -72,28 +78,67 @@ fn extract_elements(mut key_data: &[u8]) -> impl Iterator<Item = Result<Element<
     })
 }
 
+pub struct GroupKeys {
+    pub gtk: Gtk,
+    #[cfg(feature = "pmf")]
+    pub igtk: Option<Igtk>,
+}
+
+impl GroupKeys {
+    pub fn install(self, update_sink: &mut UpdateSink) {
+        update_sink.push(SecAssocUpdate::Key(Key::Gtk(self.gtk)));
+        #[cfg(feature = "pmf")]
+        if let Some(igtk) = self.igtk {
+            update_sink.push(SecAssocUpdate::Key(Key::Igtk(igtk)));
+        }
+    }
+}
+
 // Shared by message 3 and the RSN group key handshake. Run only after
 // verifying the MIC and, for encrypted data, completing key unwrap.
-pub fn extract_gtk<'a>(
-    key_data: &'a [u8],
+pub fn extract_key_data(
+    key_data: &[u8],
     negotiated_protection: &NegotiatedProtection,
     a_protection: &ProtectionInfo,
     kind: KeyType,
-) -> Result<Option<kde::Gtk<'a>>, Error> {
+    key_rsc: u64,
+) -> Result<Option<GroupKeys>, Error> {
     let mut gtk = None;
+    #[cfg(feature = "pmf")]
+    let mut igtk = None;
     let mut protection = None;
     let mut rsnxe = None;
     for element in extract_elements(key_data) {
         match element? {
-            Element::Gtk(e) => {
+            Element::Gtk(_hdr, e) => {
                 rsn_ensure!(
-                    gtk.is_none()
-                        && negotiated_protection.protection_type == ProtectionType::Rsne
-                        && Some(e.gtk.len())
-                            == negotiated_protection.group_data.tk_bytes().map(usize::from),
+                    gtk.is_none() && negotiated_protection.protection_type == ProtectionType::Rsne,
                     Error::InvalidKeyDataContent,
                 );
-                gtk = Some(e);
+                gtk = Some(
+                    Gtk::from_bytes(
+                        e.gtk,
+                        negotiated_protection.group_data,
+                        e.info.key_id(),
+                        key_rsc,
+                    )
+                    .map_err(|_| Error::InvalidKeyDataContent)?,
+                );
+            }
+            #[cfg(feature = "pmf")]
+            Element::Igtk(_hdr, e) => {
+                rsn_ensure!(igtk.is_none(), Error::InvalidKeyDataContent);
+                igtk = Some(
+                    Igtk::from_kde(e, negotiated_protection.group_mgmt_cipher())
+                        .map_err(|_| Error::InvalidKeyDataContent)?,
+                );
+            }
+            // Reject a management key we cannot install, even when PMF is compiled out.
+            Element::UnsupportedKde(hdr)
+                if hdr.oui == crate::organization::Oui::DOT11
+                    && matches!(hdr.data_type, kde::IGTK_DATA_TYPE | kde::BIGTK_DATA_TYPE) =>
+            {
+                return Err(Error::InvalidKeyDataContent);
             }
             Element::Rsne(e) | Element::LegacyWpa1(e) => {
                 rsn_ensure!(protection.replace(e).is_none(), Error::InvalidKeyDataContent);
@@ -111,7 +156,24 @@ pub fn extract_gtk<'a>(
             Error::InvalidKeyDataProtection
         );
     }
-    Ok(gtk)
+    #[cfg(feature = "pmf")]
+    match (igtk.is_some(), negotiated_protection.igtk_support()) {
+        (true, IgtkSupport::Unsupported) | (false, IgtkSupport::Required) => {
+            return Err(Error::InvalidKeyDataContent);
+        }
+        _ => (),
+    }
+
+    // WPA1 supplies its GTK separately in the group handshake.
+    if negotiated_protection.protection_type == ProtectionType::LegacyWpa1 {
+        return Ok(None);
+    }
+    let gtk = gtk.ok_or(Error::InvalidKeyDataContent)?;
+    Ok(Some(GroupKeys {
+        gtk,
+        #[cfg(feature = "pmf")]
+        igtk,
+    }))
 }
 
 #[cfg(test)]
@@ -193,7 +255,7 @@ mod tests {
         let elements = result.unwrap();
         assert_eq!(elements.len(), 1);
 
-        let [Element::Gtk(kde)] = &elements[..] else { panic!("expected GTK") };
+        let [Element::Gtk(_, kde)] = &elements[..] else { panic!("expected GTK") };
         assert_eq!(kde.info.key_id(), 1);
         assert_eq!(kde.gtk, &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
@@ -219,7 +281,7 @@ mod tests {
         assert!(elements(&buf).is_err());
         buf[7] = 0;
         let elements = elements(&buf).unwrap();
-        let [Element::Gtk(kde)] = &elements[..] else { panic!("expected GTK") };
+        let [Element::Gtk(_, kde)] = &elements[..] else { panic!("expected GTK") };
         assert_eq!(kde.info.key_id(), 0);
         assert_eq!(kde.gtk, &buf[8..]);
     }
@@ -253,18 +315,20 @@ mod tests {
         let mode = Mode::Wpa2(Cipher::Ccmp128);
         let ap = Association::new(mode, [2; 6], [4; 6], Pmk::new([0; 32]), mode.station_ie(), None)
             .unwrap();
+        let cfg = ap.ptksa.config();
         // The buffer always contains a complete GTK. Limit the declared
         // element to a partial OUI, selector, GTK header or key instead.
         let mut kde = [0xa5; 24];
         kde[..8].copy_from_slice(&[kde::TYPE, 22, 0, 15, 172, 1, 1, 0]);
-        let gtk = extract_gtk(&kde, &ap.negotiated_protection, &ap.protection, KeyType::Group)
+        let gtk = extract_key_data(&kde, &cfg.protection, &cfg.a_protection, KeyType::Group, 0)
             .unwrap()
             .unwrap();
-        assert_eq!((gtk.info.key_id(), gtk.gtk), (1, &kde[8..]));
+        use crate::key::Tk;
+        assert_eq!((gtk.gtk.key_id(), gtk.gtk.identity.tk()), (1, &kde[8..]));
         for declared in 0..22 {
             kde[1] = declared;
             assert!(matches!(
-                extract_gtk(&kde, &ap.negotiated_protection, &ap.protection, KeyType::Group),
+                extract_key_data(&kde, &cfg.protection, &cfg.a_protection, KeyType::Group, 0),
                 Err(Error::InvalidKeyDataContent)
             ));
         }

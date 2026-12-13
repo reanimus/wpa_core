@@ -19,10 +19,14 @@ macro_rules! return_none_if_unknown_usage {
 pub const TKIP: u8 = 2;
 // 3 - Reserved.
 pub const CCMP_128: u8 = 4;
+#[cfg(feature = "pmf")]
+pub const BIP_CMAC_128: u8 = 6;
 
 // Shorthands for the most commonly constructed ciphers
 pub const CIPHER_TKIP: Cipher = Cipher::new_dot11(TKIP);
 pub const CIPHER_CCMP_128: Cipher = Cipher::new_dot11(CCMP_128);
+#[cfg(feature = "pmf")]
+pub const CIPHER_BIP_CMAC_128: Cipher = Cipher::new_dot11(BIP_CMAC_128);
 
 #[derive(PartialOrd, PartialEq, Eq, Clone, Copy, Hash)]
 pub struct Cipher {
@@ -44,6 +48,10 @@ impl Cipher {
             // Support MSFT TKIP/CCMP for WPA1
             self.oui == Oui::MSFT && (self.suite_type == TKIP || self.suite_type == CCMP_128)
         } else {
+            #[cfg(feature = "pmf")]
+            if self.suite_type == BIP_CMAC_128 {
+                return true;
+            }
             matches!(self.suite_type, TKIP | CCMP_128)
         }
     }
@@ -59,6 +67,8 @@ impl Cipher {
         // IEEE 802.11-2016, 12.7.2, Table 12-4
         match self.suite_type {
             CCMP_128 => Some(16),
+            #[cfg(feature = "pmf")]
+            BIP_CMAC_128 => Some(16),
             TKIP => Some(32),
             _ => None,
         }

@@ -2,9 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::akm::{self, AKM_PSK};
+use super::akm;
 use super::cipher;
+#[cfg(feature = "wpa3")]
+use super::pmkid;
 use super::suite_selector::{SuiteList, read_suite_list, read_suite_selector};
+use crate::Mode;
+#[cfg(feature = "wpa3")]
+use crate::append::{Append, BufferTooSmall};
+#[cfg(feature = "wpa3")]
+use crate::buffer_writer::BufferWriter;
+#[cfg(feature = "wpa3")]
+use crate::ie::{MAX_STATION_IES_LEN, StationIes};
+#[cfg(feature = "wpa3")]
+use arrayvec::ArrayVec;
 use nom::branch::alt;
 use nom::combinator::{eof, map, verify};
 use nom::number::complete::{le_u8, le_u16};
@@ -28,6 +39,8 @@ pub struct Rsne {
     pub pairwise_cipher_suites: SuiteList<cipher::Cipher>,
     pub akm_suites: SuiteList<akm::Akm>,
     pub rsn_capabilities: Option<RsnCapabilities>,
+    #[cfg(feature = "wpa3")]
+    pub pmkids: ArrayVec<pmkid::Pmkid, 1>,
     pub group_mgmt_cipher_suite: Option<cipher::Cipher>,
 }
 
@@ -54,17 +67,132 @@ impl RsnCapabilities {
     pub fn is_wpa2_compatible(&self) -> bool {
         !self.no_pairwise() && !self.mgmt_frame_protection_req() && !self.ssp_amsdu_req()
     }
+
+    #[cfg(feature = "wpa3")]
+    pub fn is_wpa3_compatible(&self, wpa2_compatibility_mode: bool) -> bool {
+        self.mgmt_frame_protection_cap()
+            && (self.mgmt_frame_protection_req() || wpa2_compatibility_mode)
+            && !self.contains_unsupported_capability()
+    }
+
+    // Joint multiband, PeerKey, required SPP A-MSDU, PBAC and extended key ID.
+    fn contains_unsupported_capability(&self) -> bool {
+        self.no_pairwise() || self.ssp_amsdu_req() || self.0 & 0x3300 != 0
+    }
+}
+
+// The station SAE profile always writes through capabilities. The last
+// field for a cached association is the single PMKID. BIP-CMAC-128 is implicit.
+#[cfg(feature = "wpa3")]
+impl Rsne {
+    /// IEEE Std. 802.11-2016 9.4.2.25.1 specifies lengths for all fields.
+    fn len(&self) -> usize {
+        let mut length: usize = 4; // Element Id (1) + Length (1) + Version (2)
+        length += 4; // Group data cipher (4)
+        // Pairwise cipher count (2) + pairwise ciphers (4 * count)
+        length += 2 + 4 * self.pairwise_cipher_suites.len();
+        // AKM count (2) + AKMs (4 * count)
+        length += 2 + 4 * self.akm_suites.len();
+        if self.rsn_capabilities.is_none() {
+            return length;
+        }
+        length += 2; // RSN capabilities (2)
+        if self.pmkids.is_empty() {
+            return length;
+        }
+        // PMKID count (2) + PMKIDs (16 * count)
+        length += 2 + 16 * self.pmkids.len();
+        length
+    }
+
+    pub fn into_bytes(self, mode: Mode) -> StationIes {
+        // The negotiated station suites each have one entry. The buffer also
+        // reserves space for the H2E RSNXE outside the length-prefixed RSNE.
+        let mut buf = StationIes::from([0; MAX_STATION_IES_LEN]);
+        let mut writer = BufferWriter::new(&mut buf[..]);
+        self.write_into(&mut writer).expect("error writing RSNE into buffer");
+        let len = writer.written();
+        buf.truncate(len);
+        buf.extend(mode.station_ies()[mode.station_ie().len()..].iter().copied());
+        buf
+    }
+
+    fn write_into<A: Append>(&self, buf: &mut A) -> Result<(), BufferTooSmall> {
+        if !buf.can_append(self.len()) {
+            return Err(BufferTooSmall);
+        }
+
+        buf.append_byte(ID)?;
+        buf.append_byte(u8::try_from(self.len() - 2).map_err(|_| BufferTooSmall)?)?;
+        buf.append_value(&self.version.to_le_bytes())?;
+
+        let cipher = &self.group_data_cipher_suite;
+        buf.append_bytes(&cipher.oui[..])?;
+        buf.append_byte(cipher.suite_type)?;
+
+        buf.append_value(
+            &u16::try_from(self.pairwise_cipher_suites.len())
+                .map_err(|_| BufferTooSmall)?
+                .to_le_bytes(),
+        )?;
+        for cipher in &self.pairwise_cipher_suites {
+            buf.append_bytes(&cipher.oui[..])?;
+            buf.append_byte(cipher.suite_type)?;
+        }
+
+        buf.append_value(
+            &u16::try_from(self.akm_suites.len()).map_err(|_| BufferTooSmall)?.to_le_bytes(),
+        )?;
+        for akm in &self.akm_suites {
+            buf.append_bytes(&akm.oui[..])?;
+            buf.append_byte(akm.suite_type)?;
+        }
+
+        match self.rsn_capabilities.as_ref() {
+            None => return Ok(()),
+            Some(caps) => buf.append_value(&caps.0.to_le_bytes())?,
+        }
+        if self.pmkids.is_empty() {
+            return Ok(());
+        }
+
+        buf.append_value(
+            &u16::try_from(self.pmkids.len()).map_err(|_| BufferTooSmall)?.to_le_bytes(),
+        )?;
+        for pmkid in &self.pmkids {
+            buf.append_bytes(&pmkid[..])?;
+        }
+
+        Ok(())
+    }
 }
 
 impl Rsne {
-    // Selection is explicit. Never copy AP capabilities into the station IE.
-    pub fn derive_wpa2_s_rsne(&self) -> Self {
+    // The selected group cipher and AKM were checked while parsing the AP's RSNE.
+    pub fn derive_s_rsne(&self, mode: Mode) -> Result<Self, crate::ConfigError> {
+        #[cfg(feature = "wpa3")]
+        if let Mode::Wpa3(_) = mode {
+            // Only a transition network may omit MFPR on the AP side.
+            let wpa2_compatibility_mode = self.akm_suites.contains(&akm::AKM_PSK);
+            if !self
+                .rsn_capabilities
+                .is_some_and(|caps| caps.is_wpa3_compatible(wpa2_compatibility_mode))
+            {
+                return Err(crate::ConfigError::UnsupportedMode);
+            }
+        }
+        Ok(Self::for_station(mode))
+    }
+
+    pub fn for_station(mode: Mode) -> Self {
         Rsne {
             version: VERSION,
-            group_data_cipher_suite: self.group_data_cipher_suite,
-            pairwise_cipher_suites: [self.group_data_cipher_suite].into_iter().collect(),
-            akm_suites: [AKM_PSK].into_iter().collect(),
-            rsn_capabilities: Some(RsnCapabilities(0)),
+            group_data_cipher_suite: mode.selected_cipher(),
+            pairwise_cipher_suites: [mode.selected_cipher()].into_iter().collect(),
+            akm_suites: [mode.selected_akm()].into_iter().collect(),
+            rsn_capabilities: Some(mode.rsn_capabilities()),
+            #[cfg(feature = "wpa3")]
+            pmkids: ArrayVec::new(),
             group_mgmt_cipher_suite: None,
         }
     }
@@ -74,9 +202,10 @@ fn cipher(input: &[u8]) -> IResult<&[u8], cipher::Cipher> {
     read_suite_selector::<cipher::Cipher>(input)
 }
 
-/// The caller checks the outer IE length. Require the selected PSK suites
+/// The caller checks the outer IE length. Require the selected suites
 /// as each field is parsed, before considering any subsequent fields.
-pub fn from_bytes(input: &[u8], selected: cipher::Cipher) -> IResult<&[u8], Rsne> {
+pub fn from_bytes(input: &[u8], mode: Mode) -> IResult<&[u8], Rsne> {
+    let selected = mode.selected_cipher();
     map(
         terminated(
             (
@@ -85,12 +214,18 @@ pub fn from_bytes(input: &[u8], selected: cipher::Cipher) -> IResult<&[u8], Rsne
                 verify(le_u16, |&v| v == VERSION),
                 verify(cipher, |&c| c == selected),
                 verify(read_suite_list::<cipher::Cipher>, |s: &SuiteList<_>| s.contains(&selected)),
-                verify(read_suite_list::<akm::Akm>, |s: &SuiteList<_>| s.contains(&AKM_PSK)),
-                if_remaining!(verify(
-                    map(le_u16, RsnCapabilities),
-                    RsnCapabilities::is_wpa2_compatible
-                )),
-                // PMKSA selection is outside the PSK profile.
+                verify(read_suite_list::<akm::Akm>, |s: &SuiteList<_>| {
+                    s.contains(&mode.selected_akm())
+                }),
+                if_remaining!(verify(map(le_u16, RsnCapabilities), |caps: &RsnCapabilities| {
+                    if mode.requires_pmf() {
+                        caps.mgmt_frame_protection_cap() && !caps.contains_unsupported_capability()
+                    } else {
+                        caps.is_wpa2_compatible()
+                    }
+                })),
+                // This parser handles AP advertisements. A driver PMKID
+                // belongs only in the station request and message 2.
                 if_remaining!(verify(le_u16, |&count| count == 0)),
                 if_remaining!(cipher),
             ),
@@ -112,6 +247,8 @@ pub fn from_bytes(input: &[u8], selected: cipher::Cipher) -> IResult<&[u8], Rsne
             pairwise_cipher_suites: pairwise_list,
             akm_suites: akm_list,
             rsn_capabilities,
+            #[cfg(feature = "wpa3")]
+            pmkids: ArrayVec::new(),
             group_mgmt_cipher_suite,
         },
     )
@@ -123,6 +260,23 @@ mod tests {
     use super::cipher::CIPHER_CCMP_128;
     use super::*;
     use crate::organization::Oui;
+
+    #[cfg(feature = "wpa3")]
+    #[test]
+    fn test_invalid_wpa3_caps() {
+        assert!(!RsnCapabilities(0).is_wpa3_compatible(false));
+        let wpa3_caps = RsnCapabilities(0xc0);
+        assert!(wpa3_caps.is_wpa3_compatible(false));
+        let wpa2_wpa3_caps = RsnCapabilities(0x80);
+        assert!(wpa2_wpa3_caps.is_wpa3_compatible(true));
+        assert!(!wpa2_wpa3_caps.is_wpa3_compatible(false));
+        for bit in [1, 8, 9, 11, 12, 13] {
+            let caps = RsnCapabilities(wpa3_caps.0 | (1 << bit));
+            assert!(!caps.is_wpa3_compatible(false));
+            let caps = RsnCapabilities(wpa2_wpa3_caps.0 | (1 << bit));
+            assert!(!caps.is_wpa3_compatible(true));
+        }
+    }
 
     #[test]
     fn test_rsn_fields_representation() {
@@ -139,7 +293,7 @@ mod tests {
             0x00, 0x00, // pmk id count
             0x00, 0x0f, 0xac, 0x04, // group management cipher suite
         ];
-        let result = from_bytes(&frame, CIPHER_CCMP_128);
+        let result = from_bytes(&frame, Mode::Wpa2(crate::Cipher::Ccmp128));
         assert!(result.is_ok());
         let rsne = result.unwrap().1;
 
@@ -159,5 +313,50 @@ mod tests {
         assert_eq!(rsn_capabilities.0, 0xa8 + (0x04 << 8));
 
         assert_eq!(rsne.group_mgmt_cipher_suite, Some(CIPHER_CCMP_128));
+    }
+
+    #[cfg(feature = "wpa3")]
+    #[test]
+    fn station_with_no_pmkids_ends_at_capabilities() {
+        for method in [crate::PweMethod::Loop, crate::PweMethod::Direct] {
+            let mode = Mode::Wpa3(method);
+            let rsne = Rsne::for_station(mode);
+            assert_eq!(rsne.len(), mode.station_ie().len());
+            assert_eq!(&rsne.into_bytes(mode)[..], mode.station_ies());
+        }
+    }
+
+    #[cfg(feature = "wpa3")]
+    static PMKID_VAL: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+    #[cfg(feature = "wpa3")]
+    #[test]
+    fn test_write_until_pmkids() {
+        let expected_frame = [
+            0x30, // element id
+            30,   // length
+            0x01, 0x00, // version
+            0x00, 0x0f, 0xac, 0x04, // group data cipher suite
+            0x00, 0x00, // pairwise suite count
+            0x00, 0x00, // akm suite count
+            0xcd, 0xab, // rsn capabilities
+            0x01, 0x00, // pmkid count
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // pmkid
+        ];
+        let rsne = Rsne {
+            version: VERSION,
+            group_data_cipher_suite: CIPHER_CCMP_128,
+            pairwise_cipher_suites: SuiteList::new(),
+            akm_suites: SuiteList::new(),
+            rsn_capabilities: Some(RsnCapabilities(0xabcd)),
+            pmkids: [PMKID_VAL].into(),
+            group_mgmt_cipher_suite: None,
+        };
+        let mut short = [0; 31];
+        let mut writer = BufferWriter::new(&mut short[..]);
+        assert!(rsne.write_into(&mut writer).is_err());
+        assert_eq!(writer.written(), 0);
+        let buf = rsne.into_bytes(Mode::Wpa3(crate::PweMethod::Loop));
+        assert_eq!(&buf[..], &expected_frame[..]);
     }
 }

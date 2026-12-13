@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::ie::rsn::akm::Akm;
+use crate::ie::rsn::akm::{self, Akm};
 use crate::ie::rsn::cipher::Cipher;
 use crate::wlan_rsn::{Error, prf, rsn_ensure};
 use core::cmp::{max, min};
@@ -10,7 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 type MacAddr = [u8; 6];
 
-// PSK uses 128-bit KCK and KEK for both supported pairwise ciphers.
+// All supported AKMs use 128-bit KCK and KEK for both supported pairwise ciphers.
 const KCK_LEN: usize = 16;
 const KEK_LEN: usize = 16;
 
@@ -48,7 +48,20 @@ impl Ptk {
 
         // Derive the PTK from the PMK, providing access to the KEK, KCK and TK.
         let mut ptk = Zeroizing::new([0; 64]);
-        prf::prf(pmk, "Pairwise key expansion", &data[..], prf_bits, &mut ptk[..])?;
+        match akm.suite_type {
+            akm::PSK => prf::prf(pmk, "Pairwise key expansion", &data[..], prf_bits, &mut ptk[..])?,
+            #[cfg(feature = "pmf")]
+            akm::PSK_SHA256 | akm::SAE if cipher == crate::ie::rsn::cipher::CIPHER_CCMP_128 => {
+                // IEEE 802.11-2024, 9.4.2.23.3, Table 9-190. SAE and PSK-SHA256.
+                crate::wlan_fcg_crypto::hmac_utils::kdf_hash_length(
+                    pmk,
+                    "Pairwise key expansion",
+                    &data[..],
+                    &mut ptk[..prf_bits / 8],
+                );
+            }
+            _ => return Err(Error::PtkHierarchyUnsupportedAkmError),
+        }
         let tk_len =
             u8::try_from(tk_bits / 8).map_err(|_| Error::PtkHierarchyUnsupportedCipherError)?;
         Ok(Ptk { ptk, tk_len })
@@ -59,7 +72,7 @@ impl Ptk {
     }
 
     pub fn kek(&self) -> &[u8; KEK_LEN] {
-        self.ptk[KCK_LEN..KCK_LEN + KEK_LEN].try_into().expect("fixed PSK KEK size")
+        self.ptk[KCK_LEN..KCK_LEN + KEK_LEN].try_into().expect("fixed KEK size")
     }
 
     pub fn tk(&self) -> &[u8] {

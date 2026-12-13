@@ -4,5 +4,14 @@
 
 pub mod akm;
 pub mod cipher;
+pub(crate) mod pmkid;
 pub mod rsne;
 pub mod suite_selector;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("invalid PMKID length; expected 16 bytes but received {}", _0)]
+    InvalidPmkidLength(usize),
+}

@@ -42,7 +42,7 @@ fn roam(d: &mut Driver) {
 
 #[test]
 fn both_peers_complete_and_renew_in_all_modes() {
-    for mode in MODES {
+    for mode in common::psk_modes() {
         for early in [false, true] {
             let pmk = bound_pmk();
             let config = Association::new(

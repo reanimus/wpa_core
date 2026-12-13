@@ -6,11 +6,14 @@ mod supplicant;
 
 use crate::Mode;
 use crate::eapol;
+use crate::ie::rsn::pmkid;
 use crate::rsna::{Dot11VerifiedKeyFrame, NegotiatedProtection};
 use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
 use zerocopy::SplitByteSlice;
 
 pub use supplicant::Fourway;
+
+type MacAddr = [u8; 6];
 
 #[derive(Debug, PartialEq)]
 pub enum MessageNumber {
@@ -27,6 +30,7 @@ pub struct FourwayHandshakeFrame<B: SplitByteSlice>(Dot11VerifiedKeyFrame<B>);
 impl<B: SplitByteSlice> FourwayHandshakeFrame<B> {
     pub fn from_verified(
         frame: Dot11VerifiedKeyFrame<B>,
+        cfg: &Config,
         nonce: Option<&[u8]>,
     ) -> Result<FourwayHandshakeFrame<B>, Error> {
         // Safe: the raw frame is never exposed outside of this function.
@@ -36,7 +40,7 @@ impl<B: SplitByteSlice> FourwayHandshakeFrame<B> {
 
         // Explicit validation based on the frame's message number.
         match msg_no {
-            MessageNumber::Message1 => validate_message_1(raw_frame),
+            MessageNumber::Message1 => validate_message_1(raw_frame, cfg),
             MessageNumber::Message3 => validate_message_3(raw_frame, nonce),
             _ => return Err(Error::UnexpectedHandshakeMessage(msg_no.into())),
         }?;
@@ -63,15 +67,58 @@ impl<B: SplitByteSlice> core::ops::Deref for FourwayHandshakeFrame<B> {
     }
 }
 
+#[derive(Clone)]
 pub struct Config {
-    pub s_addr: [u8; 6],
+    pub s_addr: MacAddr,
     pub s_protection: Mode,
-    pub a_addr: [u8; 6],
+    pub a_addr: MacAddr,
     pub a_protection: ProtectionInfo,
     pub protection: NegotiatedProtection,
+    #[cfg(feature = "wpa3")]
+    pub pmkid: Option<pmkid::Pmkid>,
+    #[cfg(feature = "wpa3")]
+    pub cached_ies: Option<crate::ie::StationIes>,
+    #[cfg(feature = "wpa3")]
+    pub pmksa_caching_supported: bool,
 }
 
-fn validate_message_1<B: SplitByteSlice>(frame: &eapol::KeyFrameRx<B>) -> Result<(), Error> {
+impl Config {
+    pub fn new(
+        s_addr: MacAddr,
+        s_protection: Mode,
+        a_addr: MacAddr,
+        a_protection: ProtectionInfo,
+        protection: NegotiatedProtection,
+        #[cfg(feature = "wpa3")] pmksa_caching_supported: bool,
+    ) -> Self {
+        Config {
+            s_addr,
+            s_protection,
+            a_addr,
+            a_protection,
+            protection,
+            #[cfg(feature = "wpa3")]
+            pmkid: None,
+            #[cfg(feature = "wpa3")]
+            cached_ies: None,
+            #[cfg(feature = "wpa3")]
+            pmksa_caching_supported,
+        }
+    }
+
+    pub fn station_ies(&self) -> &[u8] {
+        #[cfg(feature = "wpa3")]
+        if let Some(ref ies) = self.cached_ies {
+            return ies;
+        }
+        self.s_protection.station_ies()
+    }
+}
+
+fn validate_message_1<B: SplitByteSlice>(
+    frame: &eapol::KeyFrameRx<B>,
+    cfg: &Config,
+) -> Result<(), Error> {
     let key_info = frame.key_frame_fields.key_info();
     // IEEE Std 802.11-2016, 12.7.2 b.4)
     rsn_ensure!(!key_info.install(), Error::InvalidInstallBitValue(MessageNumber::Message1.into()));
@@ -103,14 +150,24 @@ fn validate_message_1<B: SplitByteSlice>(frame: &eapol::KeyFrameRx<B>) -> Result
         Error::InvalidRsc(MessageNumber::Message1.into())
     );
 
-    // An optional PMKID KDE in RSN M1 does not select a cached key.
-    rsn_ensure!(
-        frame.key_data.is_empty()
-            || (frame.key_frame_fields.descriptor_type == eapol::KeyDescriptor::IEEE802DOT11
-                && frame.key_data.len() == 22
-                && frame.key_data.starts_with(&[221, 20, 0, 15, 172, 4])),
-        Error::InvalidKeyDataContent
-    );
+    // A PMKID KDE is optional. When present in SAE it must identify the
+    // exchange with this AP, even on retries and before queue admission.
+    if !frame.key_data.is_empty() {
+        rsn_ensure!(
+            !cfg.s_protection.legacy()
+                && frame.key_frame_fields.descriptor_type == eapol::KeyDescriptor::IEEE802DOT11,
+            Error::InvalidKeyDataContent
+        );
+        let pmkid = frame
+            .key_data
+            .strip_prefix(&[221, 20, 0, 15, 172, 4])
+            .ok_or(Error::InvalidKeyDataContent)?;
+        pmkid::new(pmkid).map_err(|_| Error::InvalidKeyDataContent)?;
+        #[cfg(feature = "wpa3")]
+        if let Some(expected) = cfg.pmkid {
+            rsn_ensure!(pmkid == expected, Error::InvalidKeyDataContent);
+        }
+    }
 
     // The first message of the Handshake is also required to carry a zeroed MIC.
     // Some routers however send messages without zeroing out the MIC beforehand.

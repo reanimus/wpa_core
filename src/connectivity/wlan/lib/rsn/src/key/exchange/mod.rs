@@ -14,6 +14,8 @@ pub enum Key {
     // The KCK and KEK remain in the supplicant. Export only the TK.
     Ptk(InstallKey),
     Gtk(Gtk),
+    #[cfg(feature = "pmf")]
+    Igtk(crate::key::igtk::Igtk),
 }
 
 /// Computes and returns a serialized key frame's MIC.
@@ -26,5 +28,5 @@ pub fn compute_mic_from_buf(
     let integrity_alg = protection.integrity_algorithm()?;
     let mic_len = protection.akm.mic_bytes().ok_or(Error::UnsupportedAkmSuite)? as usize;
     rsn_ensure!(mic_len == MIC_LEN, Error::InvalidMicSize);
-    Ok(integrity_alg.compute(kck, frame))
+    integrity_alg.compute(kck, frame)
 }

@@ -22,4 +22,9 @@ pub trait Append {
     {
         self.append_bytes(value.as_bytes())
     }
+
+    #[cfg(feature = "wpa3")]
+    fn append_byte(&mut self, byte: u8) -> Result<(), BufferTooSmall> {
+        self.append_bytes(&[byte])
+    }
 }

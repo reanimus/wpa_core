@@ -163,7 +163,7 @@ fn seeded_mutations() {
     };
     let mut total = 0;
     let start = std::time::Instant::now();
-    for mode in MODES {
+    for mode in common::psk_modes() {
         let mut waiting = Driver::new(mode);
         waiting.start_exchange();
         let mut established = Driver::new(mode);

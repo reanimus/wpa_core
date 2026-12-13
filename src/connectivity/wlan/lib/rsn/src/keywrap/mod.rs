@@ -31,8 +31,12 @@ pub fn keywrap_algorithm(
     akm: &akm::Akm,
 ) -> Option<&'static dyn Algorithm> {
     match key_descriptor_version {
-        1 if akm.has_known_algorithm() => Some(&Rc4),
-        2 if akm.has_known_algorithm() => Some(&NistAes),
+        1 if akm.has_known_algorithm() && akm.suite_type == akm::PSK => Some(&Rc4),
+        2 if akm.has_known_algorithm() && akm.suite_type == akm::PSK => Some(&NistAes),
+        #[cfg(feature = "pmf")]
+        3 if *akm == akm::AKM_PSK_SHA256 => Some(&NistAes),
+        #[cfg(feature = "wpa3")]
+        0 if *akm == akm::AKM_SAE => Some(&NistAes),
         _ => None,
     }
 }

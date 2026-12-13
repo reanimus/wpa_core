@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate wpa_core's own deterministic PSK test corpus.
+"""Generate wpa_core's own deterministic Personal-mode test corpus.
 
 Python 3 and cryptography >= 46. This tool uses only its inputs below.
 All key material is public test data. Never use these values on a network.
@@ -11,7 +11,10 @@ import struct
 from pathlib import Path
 
 from cryptography.hazmat.decrepit.ciphers.algorithms import ARC4
-from cryptography.hazmat.primitives.ciphers import Cipher
+from cryptography.hazmat.primitives import cmac
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 from cryptography.hazmat.primitives.keywrap import aes_key_wrap
 
 OUTPUT = Path(__file__).resolve().parents[1] / "tests/vectors.txt"
@@ -52,12 +55,104 @@ def gtk_element(key, index):
     return element(221, RSN + bytes([1, index, 0]) + key)
 
 
+def sha256_kdf(key, label, context, size):
+    data = label + context + struct.pack("<H", size * 8)
+    return b"".join(hmac.digest(key, struct.pack("<H", i) + data, "sha256")
+                    for i in range(1, 1 + (size + 31) // 32))[:size]
+
+
+# Reference arithmetic on fixed, public P-256 test points only. This is variable time.
+P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+Q = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+
+
+def coord(n):
+    return n.to_bytes(32, "big")
+
+
+def point(x, sign):
+    y2 = (x**3 - 3*x + B) % P
+    y = pow(y2, (P + 1) // 4, P)
+    if x < P and y*y % P == y2:
+        return x, y if (y ^ sign) & 1 == 0 else P - y
+    return None
+
+
+def add_points(left, right):
+    x, y = left
+    u, v = right
+    slope = (3*x*x - 3) * pow(2*y, -1, P) if left == right else (v-y) * pow(u-x, -1, P)
+    a = (slope**2 - x - u) % P
+    return a, (slope * (x - a) - y) % P
+
+
+def multiply(n, base):
+    result = base
+    for bit in bin(n)[3:]:
+        result = add_points(result, result)
+        if bit == "1":
+            result = add_points(result, base)
+    return result
+
+
+def password_element(direct, ssid, password, ap):
+    macs = max(STA, ap) + min(STA, ap)
+    if direct:
+        seed = hmac.digest(ssid, password, "sha256")
+
+        def sswu(label):
+            uniform = HKDFExpand(SHA256(), 48, b"SAE Hash to Element " + label).derive(seed)
+            u = int.from_bytes(uniform, "big") % P
+            t = -10 * u**2 % P
+            x = B * pow(3, -1, P) * (1 + pow(t*t + t, -1, P)) % P
+            return point(x, u) or point(t*x % P, u)
+
+        pt = add_points(sswu(b"u1 P1"), sswu(b"u2 P2"))
+        val = int.from_bytes(hmac.digest(bytes(32), macs, "sha256"), "big") % (Q - 1) + 1
+        return multiply(val, pt)
+    for i in range(1, 51):
+        seed = hmac.digest(macs, password + bytes([i]), "sha256")
+        x = sha256_kdf(seed, b"SAE Hunting and Pecking", coord(P), 32)
+        candidate = point(int.from_bytes(x, "big"), seed[-1])
+        if candidate:
+            return candidate
+    raise ValueError("no point in fixture")
+
+
+def sae_exchange(name, direct, ap):
+    ssid, password = b"wpa_core test", b"synthetic passphrase"
+    pwe = password_element(direct, ssid, password, ap)
+    values = {label: sample(name + "/" + label)
+              for label in ("sta_rand", "sta_mask", "ap_rand", "ap_mask")}
+    a, m, b, n = [int.from_bytes(v, "big") for v in values.values()]
+    assert all(1 < k < Q for k in (a, m, b, n, (a+m) % Q, (b+n) % Q))
+
+    def commit(rand, mask):
+        x, y = multiply(Q - mask, pwe)
+        return coord((rand + mask) % Q) + coord(x) + coord(y)
+
+    # Compute the shared secret independently using both private values.
+    x, _ = multiply(a*b % Q, pwe)
+    context = coord((a + m + b + n) % Q)
+    seed = hmac.digest(bytes(32), coord(x), "sha256")
+    material = sha256_kdf(seed, b"SAE KCK and PMK", context, 64)
+    first, second = commit(a, m), commit(b, n)
+    for who, own, peer in [("sta", first, second), ("ap", second, first)]:
+        values[who + "_commit"] = b"\x13\x00" + own
+        values[who + "_confirm"] = b"\x01\x00" + hmac.digest(
+            material[:32], b"\x01\x00" + own + peer, "sha256")
+    values.update(ssid=ssid, password=password, pmk=material[32:], pmkid=context[:16])
+    return values
+
+
 class Suite:
     def __init__(self, name, *, legacy=False, tkip=False, pmk=PMK, ap=AP, attempt=0):
         self.name = name
         self.roam = ap == ROAM_AP
         self.legacy = legacy
         self.tkip = tkip
+        self.descriptor = 1 if tkip else 2
         self.width = 32 if tkip else 16
         # Match the test nonce callback across successive associations.
         self.snonce = bytes([SNONCE[0] ^ attempt]) + SNONCE[1:]
@@ -91,14 +186,19 @@ class Suite:
         iv = sample(f"{self.name}/iv/{counter}", 16) if self.tkip and protect else bytes(16)
         if protect:
             data = self.wrap(data, iv)
-        info = bits | (1 if self.tkip else 2)
+        info = bits | self.descriptor
         header = struct.pack(">BBHBHHQ32s16s8s8x16xH", version, 3, 95 + len(data),
                              254 if self.legacy else 2, info, length, counter,
                              nonce, iv, rsc, len(data))
         packet = bytearray(header + data)
         if info & 0x100:
-            digest = "md5" if self.tkip else "sha1"
-            mic = hmac.digest(self.derived[:16], packet, digest)
+            if self.descriptor in (0, 3):
+                mac = cmac.CMAC(algorithms.AES(self.derived[:16]))
+                mac.update(bytes(packet))
+                mic = mac.finalize()
+            else:
+                digest = "md5" if self.tkip else "sha1"
+                mic = hmac.digest(self.derived[:16], packet, digest)
             packet[MIC_START:MIC_START + 16] = mic[:16]
         return packet
 
@@ -168,6 +268,87 @@ class Suite:
         return variants
 
 
+class ProtectedSuite(Suite):
+    def __init__(self, name, akm, *, direct=False, ap=AP, cached_sae=None):
+        super().__init__(name, ap=ap, attempt=int(ap == ROAM_AP or cached_sae is not None))
+        self.descriptor = {2: 2, 6: 3, 8: 0}[akm]
+        self.akm = akm
+        self.extension = element(244, b"\x20") if direct else b""
+        self.sae = {}
+        if akm != 2:
+            pmk = PMK
+            if akm == 8:
+                self.sae = cached_sae if cached_sae is not None else sae_exchange(name, direct, ap)
+                pmk = self.sae["pmk"]
+            context = b"".join(sorted([STA, ap]) + sorted([self.snonce, self.anonce]))
+            self.derived = sha256_kdf(pmk, b"Pairwise key expansion", context, 48)
+
+    def ie(self, *, ap=False):
+        # The station uses the default BIP-CMAC-128. The AP spells it out.
+        ie = super().ie()[:-3] + bytes([self.akm, 0xcc if ap else 0xc0, 0])
+        return element(48, ie[2:] + (b"\0\0" + RSN + b"\x06" if ap else b""))
+
+    def exchange(self):
+        result = super().exchange()
+        result.update(self.sae)
+        if self.sae:
+            pmkid = element(221, RSN + b"\x04" + self.sae["pmkid"])
+            result["m1"] = self.frame(0x88, 1, self.width, nonce=self.anonce, data=pmkid)
+            # With driver PMKSA caching the association request and M2 carry
+            # one PMKID inside the RSNE. The H2E extension follows the RSNE.
+            body = self.ie()[2:] + struct.pack("<H", 1) + self.sae["pmkid"]
+            cached = element(48, body) + self.extension
+            result["cached_station"] = cached
+            result["cached_m2"] = self.frame(0x108, 1, 0, nonce=self.snonce, data=cached)
+        station = self.ie() + self.extension
+        result["station"] = station
+        result["m2"] = self.frame(0x108, 1, 0, nonce=self.snonce, data=station)
+        igtk = sample(self.name + "/igtk", 16)
+        next_igtk = sample(self.name + "/newigtk", 16)
+        ipn = bytes.fromhex("563412000000")
+        rotated = bytes.fromhex("654321000000")
+
+        def management(key, slot=4, counter=ipn):
+            return element(221, RSN + b"\x09" + struct.pack("<H", slot) + counter + key)
+
+        def rekey(counter, data):
+            return self.frame(0x1380, counter, 0, data=data, protect=True, rsc=ROTATED_RSC)
+
+        base = result["ie"] + self.extension + gtk_element(self.initial, 1)
+        new = gtk_element(self.rotation, 2)
+        initial = management(igtk)
+        change = management(next_igtk, 5, rotated)
+        result.update(igtk=igtk, newigtk=next_igtk, ipn=ipn, newipn=rotated,
+                      m3=self.m3(base + initial), rekey=rekey(4, new + change),
+                      changed_igtk=self.m3(base + change),
+                      missing=self.m3(base), duplicate=self.m3(base + initial * 2),
+                      short=self.m3(base + management(igtk[:-1])),
+                      long=self.m3(base + management(igtk + b"x")),
+                      bad_slot=self.m3(base + management(igtk, 3)),
+                      bad_mgmt=self.m3(base + initial + element(221, RSN + b"\x0b")),
+                      missing_rekey=rekey(4, new),
+                      only_gtk=rekey(4, new + management(igtk, 4, rotated)),
+                      only_igtk=rekey(4, gtk_element(self.initial, 1) + change),
+                      retired=rekey(5, gtk_element(self.initial, 1) + initial),
+                      retired_reply=self.frame(0x300, 5, 0))
+        if self.roam:
+            fields = ("ie", "gtk", "newgtk", "igtk", "newigtk", "ipn", "newipn", "ptk",
+                      "m1", "m2", "m3", "m4", "rekey", "rekey_reply")
+            if self.sae:
+                fields += ("sta_rand", "sta_mask", "ap_rand", "ap_mask", "pmk", "pmkid",
+                           "cached_station", "cached_m2")
+            return {field: result[field] for field in fields}
+        if self.name == "pmf":
+            for i in range(16):
+                # Keep the GTK fixed until the IGTK history is full.
+                data = new if i == 15 else gtk_element(self.initial, 1)
+                data += management(bytes([i + 1]) * 16, 4 + i % 2, rotated)
+                result[f"rotation{i}"] = rekey(4 + i, data)
+        if self.extension:
+            result["missing_xe"] = self.m3(result["ie"] + gtk_element(self.initial, 1) + initial)
+        return result
+
+
 def generate():
     password_key = hashlib.pbkdf2_hmac("sha1", b"password", b"IEEE", 4096, 32)
     cases = {"pmk": PMK, "snonce": SNONCE, "initial_rsc": INITIAL_RSC, "rotated_rsc": ROTATED_RSC,
@@ -190,6 +371,18 @@ def generate():
         add(Suite(name + "_roam", ap=ROAM_AP, attempt=1, **options))
     # Return to AP A with its original ANonce but a fresh station nonce.
     add(Suite("derived_return", pmk=password_key, attempt=2))
+    for name, akm, direct in [("pmf", 2, False), ("psk256", 6, False),
+                              ("sae", 8, False), ("h2e", 8, True)]:
+        first = ProtectedSuite(name, akm, direct=direct)
+        add(first)
+        add(ProtectedSuite(name + "_roam", akm, direct=direct, ap=ROAM_AP))
+        if first.sae:
+            # Reuse the SAE result and AP nonce. Only the station supplies a fresh
+            # nonce for the new PTK. The AP also rotates its group keys.
+            reconnect = ProtectedSuite(name + "_reconnect", akm, direct=direct, cached_sae=first.sae)
+            values = reconnect.exchange()
+            for key in ("cached_m2", "m3", "m4", "ptk", "gtk", "igtk", "ipn"):
+                cases[f"{reconnect.name}_{key}"] = values[key]
     return "".join(f"{key} {val.hex()}\n" for key, val in sorted(cases.items()))
 
 

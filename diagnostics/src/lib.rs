@@ -90,6 +90,26 @@ pub const CASES: &[Case] = &[
         label: "PTK0 denial",
         run: refuse_rekey,
     },
+    #[cfg(feature = "pmf")]
+    Case {
+        label: "WPA2 PMF",
+        run: protected::psk,
+    },
+    #[cfg(feature = "pmf")]
+    Case {
+        label: "WPA2 PSK-SHA256",
+        run: protected::psk_sha256,
+    },
+    #[cfg(feature = "wpa3")]
+    Case {
+        label: "WPA3 SAE loop",
+        run: protected::sae_loop,
+    },
+    #[cfg(feature = "wpa3")]
+    Case {
+        label: "WPA3 SAE H2E",
+        run: protected::sae_h2e,
+    },
 ];
 
 const STA: [u8; 6] = [0x02, 0xca, 0x11, 0xab, 0x1e, 0x01];
@@ -142,6 +162,9 @@ macro_rules! trace {
     };
 }
 
+#[cfg(feature = "pmf")]
+mod protected;
+
 static CCMP: Trace = trace!("ccmp", Mode::Wpa2(Cipher::Ccmp128), None);
 static RSN_TKIP: Trace = trace!("rsn_tkip", Mode::Wpa2(Cipher::Tkip), None);
 static WPA_CCMP: Trace = trace!("wpa_ccmp", Cipher::Ccmp128);
@@ -190,8 +213,12 @@ struct Driver {
 
 impl Driver {
     fn start(t: &Trace, pmk: Pmk) -> Result<Self, &'static str> {
+        Self::with_association(t, config(t, pmk)?)
+    }
+
+    fn with_association(t: &Trace, association: Association) -> Result<Self, &'static str> {
         let mut core = Supplicant::new(TestNonce(0)).map_err(|_| "RX allocation")?;
-        let id = core.start(config(t, pmk)?, 0).map_err(|_| "start")?;
+        let id = core.start(association, 0).map_err(|_| "start")?;
         Ok(Self {
             core,
             id,

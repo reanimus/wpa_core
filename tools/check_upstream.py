@@ -8,7 +8,7 @@ from pathlib import Path
 
 WLAN = "src/connectivity/wlan/lib"
 SOURCES = [f"{WLAN}/{path}" for path in (
-    "common/rust/src", "eapol/src", "rsn/src", "sme/src/client",
+    "common/rust/src", "eapol/src", "fcg-crypto/src", "rsn/src", "sme/src/client",
 )]
 NOTICES = ("LICENSE", "PATENTS")
 

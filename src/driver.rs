@@ -33,7 +33,7 @@ pub struct EntropyError;
 /// A platform CSPRNG. Fill the entire nonce with fresh random bytes or fail.
 /// No clock, MAC address or deterministic fallback is used.
 pub trait NonceSource {
-    /// Fill every byte of the station nonce with fresh randomness.
+    /// Fill every byte with fresh randomness for an SNonce or SAE secret.
     ///
     /// # Errors
     ///
@@ -64,6 +64,10 @@ pub enum Action<'a> {
     Transmit(&'a [u8]),
     /// Install the key and perform any required driver synchronization.
     Install(&'a InstallKey),
+    /// Install the BIP-CMAC-128 key with its initial integrity packet number.
+    /// Confirm only when the driver enforces management frame protection.
+    #[cfg(feature = "pmf")]
+    InstallIgtk(&'a crate::Igtk),
 }
 
 /// Report actual submission, including any required driver synchronization.
@@ -101,7 +105,7 @@ pub enum MichaelMicFailureOutcome {
 pub enum Status {
     /// No association is active.
     Idle,
-    /// Awaiting [`Supplicant::confirm_roam`]. Early EAPOL is queued.
+    /// Awaiting [`Supplicant::confirm_roam`]. Early EAPOL is queued once the PMK is available.
     Roaming,
     /// Waiting for the initial key exchanges to finish.
     Authenticating,
@@ -129,8 +133,8 @@ pub enum Failure {
     /// A fresh M1 arrived after pairwise key installation.
     #[error("pairwise rekeying is unsupported")]
     PairwiseRekey,
-    /// Another distinct GTK would exceed the installation history.
-    #[error("no space left in GTK history")]
+    /// Another distinct group key would exceed its installation history.
+    #[error("no space left in group key history")]
     HistoryFull,
     /// No room remains for another deferred frame.
     #[error("deferred receive queue full")]
@@ -167,7 +171,7 @@ pub enum Error {
     /// An association is already active.
     #[error("association already active")]
     AlreadyAssociated,
-    /// Roaming requires a ready link with no outstanding driver work.
+    /// Starting a roam requires a ready link. Confirming one requires the target PMK.
     #[error("link is not ready to roam")]
     NotReady,
     /// Both PMKs must be bound to the same SSID. The station and negotiated
@@ -325,7 +329,7 @@ impl<R: NonceSource> Supplicant<R> {
         }
     }
 
-    /// True only after both keys, all submissions, and deferred RX have cleared.
+    /// True only after all negotiated keys, submissions and deferred RX have cleared.
     /// Conservatively close this gate during any subsequent key transaction.
     #[must_use]
     pub fn ready(&self) -> bool {
@@ -358,6 +362,7 @@ impl<R: NonceSource> Supplicant<R> {
     ///
     /// Malformed and oversized frames are [`discarded`](Disposition::Discarded).
     /// Reassociation and pending driver work defer processing of eligible frames.
+    /// A driver SAE roam discards frames until the driver supplies the target PMK.
     ///
     /// # Errors
     ///

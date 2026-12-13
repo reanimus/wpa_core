@@ -2,17 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::Algorithm;
+use super::{Algorithm, Error};
 use crate::eapol::MIC_LEN;
 use hmac::{KeyInit as _, Mac as _};
 
 pub struct HmacMd5;
 
 impl Algorithm for HmacMd5 {
-    fn compute(&self, key: &[u8], data: &[u8]) -> [u8; MIC_LEN] {
+    fn compute(&self, key: &[u8], data: &[u8]) -> Result<[u8; MIC_LEN], Error> {
         let mut hmac = hmac::Hmac::<md5::Md5>::new_from_slice(key).expect("construct new HmacMd5");
         hmac.update(data);
-        hmac.finalize().into_bytes().into()
+        Ok(hmac.finalize().into_bytes().into())
     }
 }
 
@@ -24,7 +24,7 @@ mod tests {
 
     fn run_test_case(key: &[u8], data: &[u8], expected_hex: &str) {
         let hmac_md5 = HmacMd5 {};
-        let result = hmac_md5.compute(key, data);
+        let result = hmac_md5.compute(key, data).unwrap();
 
         let expected = Vec::from_hex(expected_hex).unwrap();
         assert_eq!(&expected[..MIC_LEN], result);

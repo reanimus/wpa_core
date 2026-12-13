@@ -2,36 +2,37 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-mod frame;
+pub(crate) mod frame;
 mod state;
 
-use crate::boringssl::EcGroupId;
-use crate::ecc;
-use crate::fcg::FiniteCyclicGroup;
-use crate::hmac_utils::{HmacUtils, HmacUtilsImpl};
+use crate::{ConfigError, NonceSource};
+use arrayvec::ArrayVec;
+use frame::{AntiCloggingTokenMsg, CommitMsg, ConfirmMsg};
+use thiserror::Error;
+use zeroize::Zeroizing;
 
-use anyhow::{Error, bail};
-use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
-pub use frame::{AntiCloggingTokenMsg, CommitMsg, ConfirmMsg};
-use ieee80211::{MacAddr, Ssid};
-use log::warn;
-use mundane::hash::Sha256;
-use num_traits::FromPrimitive;
-use wlan_common::ie::rsn::akm::{self, Akm};
+pub(super) type MacAddr = [u8; 6];
 
 /// Maximum number of incorrect frames sent before SAE fails.
 const MAX_RETRIES_PER_EXCHANGE: u16 = 3;
 
 /// A shared key computed by an SAE handshake.
-#[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Key {
-    pub pmk: Vec<u8>,
-    pub pmkid: Vec<u8>,
+    pub pmk: Zeroizing<[u8; 32]>,
+    pub pmkid: [u8; 16],
+}
+
+#[cfg(test)]
+impl core::fmt::Debug for Key {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Key(..)")
+    }
 }
 
 /// IEEE Std 802.11-2020 9.4.2.241
 /// Method used to generate the PWE from a password.
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PweMethod {
     /// IEEE Std 802.11-2020, 12.4.4.2.2/12.4.4.3.2
     /// Generate the PWE using the looping hunt-and-peck method.
@@ -42,9 +43,19 @@ pub enum PweMethod {
     Direct = 1,
 }
 
+impl PweMethod {
+    pub(crate) fn from_rsnxe(rsnxe: Option<&[u8]>) -> Self {
+        if rsnxe.and_then(|xe| xe.get(2)).is_some_and(|caps| caps & 0x20 != 0) {
+            Self::Direct
+        } else {
+            Self::Loop
+        }
+    }
+}
+
 /// Types of timeout that are used by SAE handshakes. Duration and scheduling of these timeouts
 /// is left to the user of this library.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timeout {
     /// Timeout before the most recent message(s) should be resent.
     Retransmission,
@@ -52,42 +63,80 @@ pub enum Timeout {
     KeyExpiration,
 }
 
-#[derive(Debug)]
+/// Failure while preparing a new SAE exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AuthError {
+    /// Invalid network parameters or incompatible security elements.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// SAE uses a password of 1 to 63 octets.
+    #[error("invalid SAE password length")]
+    InvalidPassword,
+    /// The caller did not supply two usable independent secret scalars.
+    #[error("failed to obtain SAE entropy")]
+    Entropy,
+    /// Password element generation failed for the selected method.
+    #[error("could not derive an SAE password element")]
+    PasswordElement,
+}
+
+/// Why this SAE exchange ended without a usable key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum RejectReason {
-    /// We experienced a failure that was unrelated to data received from the peer. This likely
-    /// means we are not in a good state.
-    InternalError(Error),
-    /// Data received from the peer failed validation, and we cannot generate a PMK.
+    /// The peer explicitly refused authentication.
+    #[error("peer rejected SAE with status {0}")]
+    PeerRejected(u16),
+    /// The first peer commit was invalid.
+    #[error("SAE authentication failed")]
     AuthFailed,
     /// The peer has failed to respond or sent incorrect responses too many times.
+    #[error("SAE retry limit reached")]
     TooManyRetries,
-    /// The SAE PMKSA has expired, reauthenticate.
+    /// The SAE PMKSA has expired. Reauthenticate.
+    #[error("SAE key expired")]
     KeyExpiration,
 }
 
-impl From<Error> for RejectReason {
-    fn from(e: Error) -> Self {
-        Self::InternalError(e)
-    }
-}
-
-#[derive(Debug)]
+/// Authentication algorithm 3 frame from the selected peer, with MAC header,
+/// algorithm, transaction sequence and status stripped from the body.
+#[derive(Clone, Copy)]
 pub struct AuthFrameRx<'a> {
+    /// Authentication transaction sequence (1 for Commit, 2 for Confirm).
     pub seq: u16,
-    pub status_code: fidl_ieee80211::StatusCode,
+    /// IEEE 802.11 status code, decoded from little endian.
+    pub status_code: u16,
+    /// SAE fields following the status code.
     pub body: &'a [u8],
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+/// Authentication frame to transmit to the selected peer using algorithm 3.
+#[cfg_attr(test, derive(Debug, Clone, Eq, PartialEq))]
 pub struct AuthFrameTx {
+    /// Authentication transaction sequence (1 for Commit, 2 for Confirm).
     pub seq: u16,
-    pub status_code: fidl_ieee80211::StatusCode,
-    pub body: Vec<u8>,
+    /// IEEE 802.11 status code. Serialize this and the sequence little endian.
+    pub status_code: u16,
+    body: ArrayVec<u8, { frame::MAX_BODY_LEN }>,
+}
+
+impl AuthFrameTx {
+    /// The SAE fields to append after the status code.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Borrow this frame as input to another SAE peer.
+    #[must_use]
+    pub fn as_rx(&self) -> AuthFrameRx<'_> {
+        AuthFrameRx { seq: self.seq, status_code: self.status_code, body: self.body() }
+    }
 }
 
 /// An update generated to progress an SAE handshake. These updates should generally be converted
 /// into a frame and sent to the SAE peer.
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
+#[expect(clippy::large_enum_variant, reason = "one bounded SAE event batch, no frame allocation")]
 pub enum SaeUpdate {
     /// Send an auth frame to the peer.
     SendFrame(AuthFrameTx),
@@ -102,7 +151,8 @@ pub enum SaeUpdate {
     CancelTimeout(Timeout),
 }
 
-pub type SaeUpdateSink = Vec<SaeUpdate>;
+// Two transmissions and a timer, or two timers and a key.
+pub type SaeUpdateSink = ArrayVec<SaeUpdate, 3>;
 
 /// IEEE 802.11-2016 12.4: Simultaneous Authentication of Equals (SAE)
 ///
@@ -114,7 +164,7 @@ pub type SaeUpdateSink = Vec<SaeUpdate>;
 /// Structs implementing this trait are responsible for handling both a successful SAE handshake,
 /// various failure modes, and edge cases such as retries and timeouts.
 ///
-/// None of the functions in this trait return errors. Instead, non-fatal errors are logged, and
+/// None of the functions in this trait return errors. Instead, non-fatal errors are ignored, and
 /// fatal errors push an SaeUpdate::Reject to the update sink. Once an SaeUpdate::Reject is pushed,
 /// all further operations are no-ops.
 pub trait SaeHandshake: Send {
@@ -132,116 +182,39 @@ pub trait SaeHandshake: Send {
     fn handle_timeout(&mut self, sink: &mut SaeUpdateSink, timeout: Timeout);
 
     fn handle_frame(&mut self, sink: &mut SaeUpdateSink, frame: &AuthFrameRx<'_>) {
-        match frame::parse(frame) {
-            Ok(parse) => match parse {
+        if let Ok(parse) = frame::parse(frame) {
+            match parse {
                 frame::ParseSuccess::Commit(commit) => self.handle_commit(sink, &commit),
                 frame::ParseSuccess::Confirm(confirm) => self.handle_confirm(sink, &confirm),
                 frame::ParseSuccess::AntiCloggingToken(act_msg) => {
                     self.handle_anti_clogging_token(sink, &act_msg)
                 }
-            },
-            Err(e) => warn!("Failed to parse SAE auth frame: {}", e),
+            }
         }
     }
 }
 
-/// Creates a new SAE handshake for the given group ID and authentication parameters.
+/// Create a group 19 handshake. Only the password element survives construction.
 pub fn new_sae_handshake(
-    group_id: u16,
-    akm: Akm,
-    pwe_method: PweMethod,
-    ssid: Ssid,
-    password: Vec<u8>,
-    password_id: Option<Vec<u8>>,
-    mac: MacAddr,
-    peer_mac: MacAddr,
-) -> Result<Box<dyn SaeHandshake>, Error> {
-    match akm.suite_type {
-        akm::SAE | akm::FT_SAE => (),
-        _ => bail!("Cannot construct SAE handshake with AKM {:?}", akm),
-    };
-    let (hmac, group_constructor) = match EcGroupId::from_u16(group_id) {
-        Some(EcGroupId::P256) => {
-            // IEEE 802.11-2020 12.4.2
-            // Group 19 has a 256-bit prime length, thus we use SHA256.
-            let hmac = Box::new(HmacUtilsImpl::<Sha256>::new());
-            let group_constructor = Box::new(|| {
-                ecc::Group::new(EcGroupId::P256).map(|group| {
-                    Box::new(group)
-                        as Box<
-                            dyn FiniteCyclicGroup<
-                                Element = <ecc::Group as FiniteCyclicGroup>::Element,
-                            >,
-                        >
-                })
-            });
-            (hmac, group_constructor)
-        }
-        _ => bail!("Unsupported SAE group id: {}", group_id),
-    };
-    Ok(Box::new(state::SaeHandshakeImpl::new(
-        group_constructor,
-        SaeParameters {
-            hmac,
-            pwe_method,
-            ssid,
-            password,
-            password_id,
-            sta_a_mac: mac,
-            sta_b_mac: peer_mac,
-        },
-    )?))
-}
-
-/// Creates a new SAE handshake in response to a first message from a peer, using the FCG indicated
-/// by the peer if possible. In a successful handshake, this will immediately push a Commit and
-/// Confirm to the given update sink.
-pub fn join_sae_handshake(
-    sink: &mut SaeUpdateSink,
-    first_frame: &AuthFrameRx<'_>,
-    akm: Akm,
-    ssid: Ssid,
-    password: Vec<u8>,
-    mac: MacAddr,
-    peer_mac: MacAddr,
-) -> Result<Box<dyn SaeHandshake>, Error> {
-    let parsed_frame = frame::parse(first_frame)?;
-    // IEEE 802.11-2020 12.4.4.2.3
-    // The first frame of the exchange indicates the use of hash to element via
-    // a special status code.
-    let pwe_method = match first_frame.status_code {
-        fidl_ieee80211::StatusCode::Success => PweMethod::Loop,
-        fidl_ieee80211::StatusCode::SaeHashToElement => PweMethod::Direct,
-        other => bail!("Unexpected status code {:?} in first frame", other),
-    };
-    match parsed_frame {
-        frame::ParseSuccess::Commit(commit) => {
-            let mut handshake = new_sae_handshake(
-                commit.group_id,
-                akm,
-                pwe_method,
-                ssid,
-                password,
-                None,
-                mac,
-                peer_mac,
-            )?;
-            handshake.handle_commit(sink, &commit);
-            Ok(handshake)
-        }
-        _ => bail!("Recieved incorrect first frame of SAE handshake"),
+    params: SaeParameters<'_>,
+    source: &mut impl NonceSource,
+) -> Result<state::SaeHandshakeImpl, AuthError> {
+    if !(1..=63).contains(&params.password.len()) {
+        return Err(AuthError::InvalidPassword);
     }
+    state::SaeHandshakeImpl::new(params, source)
 }
 
-pub(crate) struct SaeParameters {
-    pub hmac: Box<dyn HmacUtils + Send>,
+pub use state::SaeHandshakeImpl;
+
+pub(crate) struct SaeParameters<'a> {
     pub pwe_method: PweMethod,
     // IEEE Std 802.11-2020 12.4.4.2.3/12.4.4.3.3: The SSID is needed to generate a password
     // seed.
-    pub ssid: Ssid,
+    pub ssid: &'a [u8],
     // IEEE Std 802.11-2020 12.4.3
-    pub password: Vec<u8>,
-    pub password_id: Option<Vec<u8>>,
+    pub password: &'a [u8],
+    pub password_id: Option<&'a [u8]>,
     // IEEE Std 802.11-2016 12.4.4.2.2: The MacAddrs are needed to generate a password seed.
     pub sta_a_mac: MacAddr,
     pub sta_b_mac: MacAddr,
@@ -249,63 +222,45 @@ pub(crate) struct SaeParameters {
 
 #[cfg(test)]
 mod tests {
-    #![allow(unused_variables)] // Allow unused variables in tests.
     use super::*;
     use assert_matches::assert_matches;
-    use std::convert::TryFrom;
-    use std::sync::LazyLock;
-    use test_case::test_case;
-    use wlan_common::ie::rsn::akm::{AKM_PSK, AKM_SAE};
 
     // IEEE 802.11-2016 Annex J.10 SAE test vector
-    const TEST_SSID: &'static str = "SSID not in 802.11-2016";
-    const TEST_PWD: &'static str = "thisisreallysecret";
+    const TEST_SSID: &str = "SSID not in 802.11-2016";
+    const TEST_PWD: &str = "thisisreallysecret";
 
-    pub(crate) static TEST_STA_A: LazyLock<MacAddr> =
-        LazyLock::new(|| MacAddr::from([0x7b, 0x88, 0x56, 0x20, 0x2d, 0x8d]));
-    pub(crate) static TEST_STA_B: LazyLock<MacAddr> =
-        LazyLock::new(|| MacAddr::from([0xe2, 0x47, 0x1c, 0x0a, 0x5a, 0xcb]));
+    const TEST_STA_A: MacAddr = [0x7b, 0x88, 0x56, 0x20, 0x2d, 0x8d];
+    const TEST_STA_B: MacAddr = [0xe2, 0x47, 0x1c, 0x0a, 0x5a, 0xcb];
 
-    #[test]
-    fn bad_akm() {
-        let akm = AKM_PSK;
-        let res = new_sae_handshake(
-            19,
-            akm,
-            PweMethod::Loop,
-            Ssid::try_from(TEST_SSID).unwrap(),
-            Vec::from(TEST_PWD),
-            None, // Not required for PweMethod::Loop
-            *TEST_STA_A,
-            *TEST_STA_B,
-        );
-        assert!(res.is_err());
-        assert!(
-            format!("{}", res.err().unwrap())
-                .contains("Cannot construct SAE handshake with AKM 00-0F-AC:2")
-        );
-    }
-
-    #[test]
-    fn bad_fcg() {
-        let akm = AKM_SAE;
-        let res = new_sae_handshake(
-            200,
-            akm,
-            PweMethod::Loop,
-            Ssid::try_from(TEST_SSID).unwrap(),
-            Vec::from(TEST_PWD),
-            None, // Not required for PweMethod::Loop
-            *TEST_STA_A,
-            *TEST_STA_B,
-        );
-        assert!(res.is_err());
-        assert!(format!("{}", res.err().unwrap()).contains("Unsupported SAE group id: 200"));
+    fn peer(
+        pwe_method: PweMethod,
+        password: &[u8],
+        sta_a_mac: MacAddr,
+        sta_b_mac: MacAddr,
+    ) -> SaeHandshakeImpl {
+        let mut seed = sta_a_mac[0];
+        let mut source = |out: &mut [u8; 32]| {
+            out.fill(seed);
+            seed = seed.wrapping_add(1);
+            Ok(())
+        };
+        new_sae_handshake(
+            SaeParameters {
+                pwe_method,
+                ssid: TEST_SSID.as_bytes(),
+                password,
+                password_id: None,
+                sta_a_mac,
+                sta_b_mac,
+            },
+            &mut source,
+        )
+        .unwrap()
     }
 
     struct TestHandshake {
-        sta1: Box<dyn SaeHandshake>,
-        sta2: Box<dyn SaeHandshake>,
+        sta1: SaeHandshakeImpl,
+        sta2: SaeHandshakeImpl,
     }
 
     // Helper structs for differentiating Commit/Confirm messages once they've been converted into
@@ -347,24 +302,24 @@ mod tests {
         }
     }
 
-    fn expect_commit(sink: &mut Vec<SaeUpdate>) -> CommitTx {
+    fn expect_commit(sink: &mut SaeUpdateSink) -> CommitTx {
         let commit = assert_matches!(sink.remove(0), SaeUpdate::SendFrame(frame) => frame);
-        assert_matches!(frame::parse(&to_rx(&commit)), Ok(frame::ParseSuccess::Commit(msg)));
+        assert_matches!(frame::parse(&to_rx(&commit)), Ok(frame::ParseSuccess::Commit(_)));
         CommitTx(commit)
     }
 
-    fn expect_confirm(sink: &mut Vec<SaeUpdate>) -> ConfirmTx {
+    fn expect_confirm(sink: &mut SaeUpdateSink) -> ConfirmTx {
         let confirm = assert_matches!(sink.remove(0), SaeUpdate::SendFrame(frame) => frame);
-        assert_matches!(frame::parse(&to_rx(&confirm)), Ok(frame::ParseSuccess::Confirm(msg)));
+        assert_matches!(frame::parse(&to_rx(&confirm)), Ok(frame::ParseSuccess::Confirm(_)));
         ConfirmTx(confirm)
     }
 
-    fn expect_reset_timeout(sink: &mut Vec<SaeUpdate>, timeout: Timeout) {
-        assert_matches!(sink.remove(0), SaeUpdate::ResetTimeout(timeout));
+    fn expect_reset_timeout(sink: &mut SaeUpdateSink, timeout: Timeout) {
+        assert_matches!(sink.remove(0), SaeUpdate::ResetTimeout(actual) if actual == timeout);
     }
 
-    fn expect_cancel_timeout(sink: &mut Vec<SaeUpdate>, timeout: Timeout) {
-        assert_matches!(sink.remove(0), SaeUpdate::CancelTimeout(timeout));
+    fn expect_cancel_timeout(sink: &mut SaeUpdateSink, timeout: Timeout) {
+        assert_matches!(sink.remove(0), SaeUpdate::CancelTimeout(actual) if actual == timeout);
     }
 
     struct TestHandshakeConfig {
@@ -384,34 +339,13 @@ mod tests {
     // Test helper to advance through successful steps of an SAE handshake.
     impl TestHandshake {
         fn new(cfg: TestHandshakeConfig) -> Self {
-            let akm = AKM_SAE;
-            let sta1 = new_sae_handshake(
-                19,
-                akm.clone(),
-                cfg.pwe_method,
-                Ssid::try_from(TEST_SSID).unwrap(),
-                Vec::from(TEST_PWD),
-                None, // Not required for PweMethod::Loop
-                *TEST_STA_A,
-                *TEST_STA_B,
-            )
-            .unwrap();
-            let sta2 = new_sae_handshake(
-                19,
-                akm,
-                cfg.pwe_method,
-                Ssid::try_from(TEST_SSID).unwrap(),
-                Vec::from(TEST_PWD),
-                None, // Not required for PweMethod::Loop
-                *TEST_STA_B,
-                *TEST_STA_A,
-            )
-            .unwrap();
+            let sta1 = peer(cfg.pwe_method, TEST_PWD.as_bytes(), TEST_STA_A, TEST_STA_B);
+            let sta2 = peer(cfg.pwe_method, TEST_PWD.as_bytes(), TEST_STA_B, TEST_STA_A);
             Self { sta1, sta2 }
         }
 
         fn sta1_init(&mut self) -> CommitTx {
-            let mut sink = vec![];
+            let mut sink = SaeUpdateSink::new();
             self.sta1.initiate_sae(&mut sink);
             assert_eq!(sink.len(), 2);
             let commit = expect_commit(&mut sink);
@@ -420,7 +354,7 @@ mod tests {
         }
 
         fn sta2_handle_commit(&mut self, commit1: CommitRx<'_>) -> (CommitTx, ConfirmTx) {
-            let mut sink = vec![];
+            let mut sink = SaeUpdateSink::new();
             self.sta2.handle_commit(&mut sink, &commit1.msg());
             assert_eq!(sink.len(), 3);
             let commit2 = expect_commit(&mut sink);
@@ -430,7 +364,7 @@ mod tests {
         }
 
         fn sta1_handle_commit(&mut self, commit2: CommitRx<'_>) -> ConfirmTx {
-            let mut sink = vec![];
+            let mut sink = SaeUpdateSink::new();
             self.sta1.handle_commit(&mut sink, &commit2.msg());
             assert_eq!(sink.len(), 2);
             let confirm1 = expect_confirm(&mut sink);
@@ -446,11 +380,8 @@ mod tests {
             Self::__internal_handle_confirm(&mut self.sta2, confirm1.msg())
         }
 
-        fn __internal_handle_confirm(
-            sta: &mut Box<dyn SaeHandshake>,
-            confirm: ConfirmMsg<'_>,
-        ) -> Key {
-            let mut sink = vec![];
+        fn __internal_handle_confirm(sta: &mut SaeHandshakeImpl, confirm: ConfirmMsg<'_>) -> Key {
+            let mut sink = SaeUpdateSink::new();
             sta.handle_confirm(&mut sink, &confirm);
             assert_eq!(sink.len(), 3);
             expect_cancel_timeout(&mut sink, Timeout::Retransmission);
@@ -459,8 +390,16 @@ mod tests {
         }
     }
 
-    #[test_case(TestHandshakeConfig::looping(); "looping")]
-    #[test_case(TestHandshakeConfig::direct(); "direct")]
+    #[test]
+    fn sae_handshake_success_loop() {
+        sae_handshake_success(TestHandshakeConfig::looping());
+    }
+
+    #[test]
+    fn sae_handshake_success_direct() {
+        sae_handshake_success(TestHandshakeConfig::direct());
+    }
+
     fn sae_handshake_success(cfg: TestHandshakeConfig) {
         let mut handshake = TestHandshake::new(cfg);
         let commit1 = handshake.sta1_init();
@@ -473,38 +412,17 @@ mod tests {
 
     #[test]
     fn password_mismatch() {
-        let akm = AKM_SAE;
-        let sta1 = new_sae_handshake(
-            19,
-            akm.clone(),
-            PweMethod::Loop,
-            Ssid::try_from(TEST_SSID).unwrap(),
-            Vec::from(TEST_PWD),
-            None, // Not required for PweMethod::Loop
-            *TEST_STA_A,
-            *TEST_STA_B,
-        )
-        .unwrap();
-        let sta2 = new_sae_handshake(
-            19,
-            akm,
-            PweMethod::Loop,
-            Ssid::try_from(TEST_SSID).unwrap(),
-            Vec::from("other_pwd"),
-            None, // Not required for PweMethod::Loop
-            *TEST_STA_B,
-            *TEST_STA_A,
-        )
-        .unwrap();
+        let sta1 = peer(PweMethod::Loop, TEST_PWD.as_bytes(), TEST_STA_A, TEST_STA_B);
+        let sta2 = peer(PweMethod::Loop, b"other_pwd", TEST_STA_B, TEST_STA_A);
         let mut handshake = TestHandshake { sta1, sta2 };
 
         let commit1 = handshake.sta1_init();
         let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.to_rx());
         let confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
 
-        let mut sink1 = vec![];
+        let mut sink1 = SaeUpdateSink::new();
         handshake.sta1.handle_confirm(&mut sink1, &confirm2.to_rx().msg());
-        let mut sink2 = vec![];
+        let mut sink2 = SaeUpdateSink::new();
         handshake.sta2.handle_confirm(&mut sink2, &confirm1.to_rx().msg());
         // The confirm is dropped both ways.
         assert_eq!(sink1.len(), 0);
@@ -516,8 +434,8 @@ mod tests {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
 
         let commit1 = handshake.sta1_init();
-        let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
-        let mut sink = vec![];
+        let (_commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_confirm(&mut sink, &confirm2.to_rx().msg());
         assert_eq!(sink.len(), 2);
         let commit1_retry = expect_commit(&mut sink);
@@ -531,10 +449,10 @@ mod tests {
     fn retry_commit_on_anti_clogging_token() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
 
-        let commit1 = handshake.sta1_init();
+        let _commit1 = handshake.sta1_init();
 
         // Simulate an anti-clogging token sent to sta1.
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         let anti_clogging_token = "anticloggingtokentext";
         let act_msg = AntiCloggingTokenMsg {
             group_id: 19,
@@ -561,10 +479,10 @@ mod tests {
 
         let commit1 = handshake.sta1_init();
         let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.to_rx());
-        let confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
+        let _confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
 
-        let mut sink = vec![];
-        let confirm2_wrong = ConfirmTx(frame::write_confirm(1, &[1; 32][..]));
+        let mut sink = SaeUpdateSink::new();
+        let confirm2_wrong = ConfirmTx(frame::write_confirm(1, &[1; 32]));
         handshake.sta1.handle_confirm(&mut sink, &confirm2_wrong.to_rx().msg());
         assert_eq!(sink.len(), 0); // Ignored.
 
@@ -598,13 +516,13 @@ mod tests {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
         let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
-        let (commit2_retry, confirm2_retry) = handshake.sta2_handle_commit(commit1.to_rx());
+        let (_commit2_retry, confirm2_retry) = handshake.sta2_handle_commit(commit1.to_rx());
         // Send STA1 the second confirm message first.
         let confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
         let key1 = handshake.sta1_handle_confirm(confirm2.clone().to_rx());
 
         // STA1 should respond to the second confirm with its own confirm.
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_confirm(&mut sink, &confirm2_retry.to_rx().msg());
         assert_eq!(sink.len(), 1);
         let confirm1_retry = expect_confirm(&mut sink);
@@ -636,7 +554,7 @@ mod tests {
         handshake.sta1_handle_confirm(confirm2.clone().to_rx());
 
         // STA1 has completed it's side of the handshake.
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_confirm(&mut sink, &confirm2.to_rx().msg());
         assert!(sink.is_empty());
     }
@@ -651,7 +569,7 @@ mod tests {
             anti_clogging_token: None,
         };
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_commit(&mut sink, &commit1_wrong);
         assert_eq!(sink.len(), 1);
         assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::AuthFailed));
@@ -668,7 +586,7 @@ mod tests {
             element: &[0xcd; 64][..],
             anti_clogging_token: None,
         };
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_commit(&mut sink, &commit2_wrong);
         assert_eq!(sink.len(), 0);
     }
@@ -678,7 +596,7 @@ mod tests {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_commit(&mut sink, &commit1.to_rx().msg());
         assert_eq!(sink.len(), 1);
         assert_matches!(sink.remove(0), SaeUpdate::ResetTimeout(Timeout::Retransmission));
@@ -688,7 +606,7 @@ mod tests {
     fn maximum_commit_retries() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
-        let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
+        let (commit2, _confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
 
         // STA2 should allow MAX_RETRIES_PER_EXCHANGE retry operations before giving up.
         for i in 0..MAX_RETRIES_PER_EXCHANGE {
@@ -699,7 +617,7 @@ mod tests {
         }
 
         // The last straw!
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta2.handle_commit(&mut sink, &commit1.to_rx().msg());
         assert_eq!(sink.len(), 1);
         assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::TooManyRetries));
@@ -709,7 +627,7 @@ mod tests {
     fn completed_exchange_fails_after_retries() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
-        let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
+        let (commit2, _confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
 
         // STA2 should allow MAX_RETRIES_PER_EXCHANGE retry operations before giving up. We subtract 1
         // here for the reason explained in the note below.
@@ -720,7 +638,7 @@ mod tests {
             assert_eq!(confirm2_retry.to_rx().msg().send_confirm, i + 2);
         }
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
 
         // Generate 3 different confirm messages for our testing...
         let confirm1_sc1 = handshake.sta1_handle_commit(commit2.clone().to_rx());
@@ -769,7 +687,7 @@ mod tests {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_timeout(&mut sink, Timeout::Retransmission);
         let commit1_retry = expect_commit(&mut sink);
         expect_reset_timeout(&mut sink, Timeout::Retransmission);
@@ -780,9 +698,9 @@ mod tests {
     fn resend_confirm_after_retransmission_timeout() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
-        let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
+        let (_commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta2.handle_timeout(&mut sink, Timeout::Retransmission);
         // On timeout we should only send commit and confirm.
         let confirm2_retry = expect_confirm(&mut sink);
@@ -798,8 +716,8 @@ mod tests {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
 
-        let mut sink = vec![];
-        for i in 0..MAX_RETRIES_PER_EXCHANGE {
+        let mut sink = SaeUpdateSink::new();
+        for _i in 0..MAX_RETRIES_PER_EXCHANGE {
             handshake.sta1.handle_timeout(&mut sink, Timeout::Retransmission);
             let commit1_retry = expect_commit(&mut sink);
             expect_reset_timeout(&mut sink, Timeout::Retransmission);
@@ -816,9 +734,9 @@ mod tests {
     fn abort_confirm_after_too_many_timeouts() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
         let commit1 = handshake.sta1_init();
-        let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
+        let (_commit2, confirm2) = handshake.sta2_handle_commit(commit1.clone().to_rx());
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         for i in 0..MAX_RETRIES_PER_EXCHANGE {
             handshake.sta2.handle_timeout(&mut sink, Timeout::Retransmission);
             // On timeout we should only send commit and confirm.
@@ -838,15 +756,15 @@ mod tests {
     #[test]
     fn ignore_unexpected_retransmit_timeout() {
         let mut handshake = TestHandshake::new(TestHandshakeConfig::looping());
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         // Timeout::Retransmission is ignored while in New state.
         handshake.sta1.handle_timeout(&mut sink, Timeout::Retransmission);
         assert!(sink.is_empty());
 
         let commit1 = handshake.sta1_init();
         let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.to_rx());
-        let confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
-        let key1 = handshake.sta1_handle_confirm(confirm2.to_rx());
+        let _confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
+        let _key1 = handshake.sta1_handle_confirm(confirm2.to_rx());
 
         // Timeout::Retransmission is ignored while in Accepted state.
         handshake.sta1.handle_timeout(&mut sink, Timeout::Retransmission);
@@ -859,10 +777,10 @@ mod tests {
         handshake.sta1_init();
 
         // Early key expiration indicates that something has gone very wrong, so we abort.
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_timeout(&mut sink, Timeout::KeyExpiration);
         assert_eq!(sink.len(), 1);
-        assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::InternalError(_)));
+        assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::KeyExpiration));
     }
 
     #[test]
@@ -871,10 +789,10 @@ mod tests {
         // Timeout::KeyExpiration is only expected once our handshake has completed.
         let commit1 = handshake.sta1_init();
         let (commit2, confirm2) = handshake.sta2_handle_commit(commit1.to_rx());
-        let confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
-        let key1 = handshake.sta1_handle_confirm(confirm2.to_rx());
+        let _confirm1 = handshake.sta1_handle_commit(commit2.to_rx());
+        let _key1 = handshake.sta1_handle_confirm(confirm2.to_rx());
 
-        let mut sink = vec![];
+        let mut sink = SaeUpdateSink::new();
         handshake.sta1.handle_timeout(&mut sink, Timeout::KeyExpiration);
         assert_eq!(sink.len(), 1);
         assert_matches!(sink.remove(0), SaeUpdate::Reject(RejectReason::KeyExpiration));
