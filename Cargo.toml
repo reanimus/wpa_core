@@ -11,7 +11,7 @@ license = "BSD-2-Clause"
 readme = "README.md"
 include = [
     "/src/**", "/tests/**", "/tools/vectors.py", "/tools/check_upstream.py",
-    "/Cargo.toml", "/Cargo.lock", "/README.md", "/UPSTREAM.md",
+    "/Cargo.toml", "/Cargo.lock", "/README.md", "/UPSTREAM.md", "/PORTING.md",
     "/LICENSE", "/PATENTS",
 ]
 
@@ -21,13 +21,16 @@ revision = "08effcaa9f747b896c2a78b44aa2c939e53297c9"
 
 [dependencies]
 aes-kw = { version = "0.3.1", default-features = false, features = ["zeroize"] }
+arrayvec = { version = "0.7.8", default-features = false }
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 md-5 = { version = "0.11", default-features = false, features = ["zeroize"] }
+nom = { version = "8", default-features = false }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 rc4 = { version = "0.2", default-features = false, features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6", default-features = false }
 thiserror = { version = "2", default-features = false }
+zerocopy = { version = "0.8.48", default-features = false, features = ["derive"] }
 zeroize = { version = "1.9.1", default-features = false }
 
 [dev-dependencies]

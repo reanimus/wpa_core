@@ -82,19 +82,33 @@
 
 extern crate alloc;
 
-mod crypto;
-mod eapol;
-mod handshake;
-mod ie;
-mod keywrap;
-mod rsna;
+#[path = "connectivity/wlan/lib/common/rust/src/organization.rs"]
+mod organization;
+#[path = "connectivity/wlan/lib/sme/src/client/protection.rs"]
+mod protection;
+#[path = "connectivity/wlan/lib/rsn/src/lib.rs"]
+mod wlan_rsn;
+use wlan_rsn::{key, rsna};
 
-pub use crypto::Pmk;
-pub use eapol::MAX_EAPOL_LEN;
-pub use handshake::{GTK_HISTORY_CAPACITY, InstallKey, KeyType};
-pub use ie::{Association, Cipher, ConfigError, Mode};
-pub use rsna::{
+#[path = "connectivity/wlan/lib/common/rust/src/append.rs"]
+mod append;
+#[path = "connectivity/wlan/lib/common/rust/src/buffer_reader.rs"]
+mod buffer_reader;
+#[path = "connectivity/wlan/lib/common/rust/src/buffer_writer.rs"]
+mod buffer_writer;
+mod driver;
+#[path = "connectivity/wlan/lib/eapol/src/lib.rs"]
+mod eapol;
+mod ie;
+mod install;
+
+pub use driver::{
     AUTH_TIMEOUT_MS, Action, ActionId, AssociationId, CONFIRM_TIMEOUT_MS, Disposition,
     EntropyError, Error, Failure, MIC_HOLD_MS, MichaelMicFailureOutcome, NonceSource, RETRY_MS,
     RX_CAPACITY, Status, Submission, Supplicant,
 };
+pub use eapol::MAX_EAPOL_LEN;
+pub use ie::{Cipher, ConfigError, Mode};
+pub use install::{GTK_HISTORY_CAPACITY, InstallKey, KeyType};
+pub use key::Pmk;
+pub use protection::Association;

@@ -4,60 +4,47 @@
 
 pub mod kde;
 
-use crate::Error;
-use nom::bytes::streaming::take;
-use nom::combinator::complete;
-use nom::error::Error as NomError;
-use nom::multi::many0;
+use crate::KeyType;
+use crate::ie::{RSNXE, rsn::rsne};
+use crate::rsna::{NegotiatedProtection, ProtectionType};
+use crate::wlan_rsn::{Error, ProtectionInfo, rsn_ensure};
+use nom::bytes::complete::take;
 use nom::{IResult, Needed, Parser};
-use std::num::NonZero;
-use wlan_common::ie::rsn::rsne;
-use wlan_common::ie::{Id, RsnxeOctet1, parse_rsnxe, wpa};
 
-#[derive(Debug, PartialEq)]
-pub enum Element {
-    Gtk(kde::Header, kde::Gtk),
-    Igtk(kde::Header, kde::Igtk),
-    Rsne(rsne::Rsne),
-    Rsnxe(RsnxeOctet1),
-    LegacyWpa1(wpa::WpaIe),
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub enum Element<'a> {
+    Gtk(kde::Gtk<'a>),
+    Rsne(&'a [u8]),
+    Rsnxe(&'a [u8]),
+    LegacyWpa1(&'a [u8]),
     Padding,
-    UnsupportedKde(kde::Header),
-    UnsupportedIe(u8, u8),
+    UnsupportedKde,
+    UnsupportedIe,
 }
 
 fn peek_u8_at(index: usize) -> impl FnMut(&[u8]) -> IResult<&[u8], u8> {
     move |input: &[u8]| {
         if input.len() <= index {
-            Err(nom::Err::Incomplete(Needed::Size(NonZero::new(index + 1).unwrap())))
+            Err(nom::Err::Incomplete(Needed::new(index + 1)))
         } else {
             Ok((input, input[index]))
         }
     }
 }
 
-fn parse_ie(i0: &[u8]) -> IResult<&[u8], Element> {
+fn parse_ie(i0: &[u8]) -> IResult<&[u8], Element<'_>> {
     let (i1, id) = peek_u8_at(0).parse(i0)?;
     let (i2, len) = peek_u8_at(1).parse(i1)?;
     let (out, bytes) = take(2 + (len as usize)).parse(i2)?;
-    match Id(id) {
-        Id::RSNE => {
-            let (_, rsne) = rsne::from_bytes(bytes)?;
-            Ok((out, Element::Rsne(rsne)))
-        }
-        Id::RSNXE => {
-            // IEEE Std 802.11-2020 Section 9.4.2.241 only defines the first octet of RSNXE.
-            if let Some(octet_1) = parse_rsnxe(&bytes[2..]).rsnxe_octet_1 {
-                Ok((out, Element::Rsnxe(*octet_1)))
-            } else {
-                Ok((out, Element::UnsupportedIe(id, len)))
-            }
-        }
-        _ => Ok((out, Element::UnsupportedIe(id, len))),
+    // Preserve the complete element for byte-exact comparison to the AP.
+    match id {
+        rsne::ID => Ok((out, Element::Rsne(bytes))),
+        RSNXE => Ok((out, Element::Rsnxe(bytes))),
+        _ => Ok((out, Element::UnsupportedIe)),
     }
 }
 
-fn parse_element(input: &[u8]) -> IResult<&[u8], Element> {
+fn parse_element(input: &[u8]) -> IResult<&[u8], Element<'_>> {
     let (_, type_) = peek_u8_at(0).parse(input)?;
     match type_ {
         kde::TYPE => kde::parse(input),
@@ -65,120 +52,76 @@ fn parse_element(input: &[u8]) -> IResult<&[u8], Element> {
     }
 }
 
-fn parse_elements(input: &[u8]) -> IResult<&[u8], Vec<Element>> {
-    many0(complete(parse_element)).parse(input)
+// Walk one element at a time without allocating a list. An incomplete
+// trailing element invalidates the whole message, even after a valid GTK.
+fn extract_elements(mut key_data: &[u8]) -> impl Iterator<Item = Result<Element<'_>, Error>> {
+    core::iter::from_fn(move || {
+        if key_data.is_empty() {
+            return None;
+        }
+        match parse_element(key_data) {
+            Ok((rest, element)) => {
+                key_data = rest;
+                Some(Ok(element))
+            }
+            Err(_) => {
+                key_data = &[];
+                Some(Err(Error::InvalidKeyDataContent))
+            }
+        }
+    })
 }
 
-#[allow(clippy::result_large_err, reason = "mass allow for https://fxbug.dev/381896734")]
-pub fn extract_elements(key_data: &[u8]) -> Result<Vec<Element>, Error> {
-    match parse_elements(&key_data[..]) {
-        Ok((_, elements)) => Ok(elements),
-        Err(nom::Err::Error(NomError { code, .. })) => Err(Error::InvalidKeyData(code).into()),
-        Err(nom::Err::Failure(NomError { code, .. })) => Err(Error::InvalidKeyData(code).into()),
-        Err(nom::Err::Incomplete(_)) => Ok(vec![]),
+// Shared by message 3 and the RSN group key handshake. Run only after
+// verifying the MIC and, for encrypted data, completing key unwrap.
+pub fn extract_gtk<'a>(
+    key_data: &'a [u8],
+    negotiated_protection: &NegotiatedProtection,
+    a_protection: &ProtectionInfo,
+    kind: KeyType,
+) -> Result<Option<kde::Gtk<'a>>, Error> {
+    let mut gtk = None;
+    let mut protection = None;
+    let mut rsnxe = None;
+    for element in extract_elements(key_data) {
+        match element? {
+            Element::Gtk(e) => {
+                rsn_ensure!(
+                    gtk.is_none()
+                        && negotiated_protection.protection_type == ProtectionType::Rsne
+                        && Some(e.gtk.len())
+                            == negotiated_protection.group_data.tk_bytes().map(usize::from),
+                    Error::InvalidKeyDataContent,
+                );
+                gtk = Some(e);
+            }
+            Element::Rsne(e) | Element::LegacyWpa1(e) => {
+                rsn_ensure!(protection.replace(e).is_none(), Error::InvalidKeyDataContent);
+            }
+            Element::Rsnxe(e) => {
+                rsn_ensure!(rsnxe.replace(e).is_none(), Error::InvalidKeyDataContent);
+            }
+            _ => (),
+        }
     }
+    // M3 must carry the AP's full protection. Group rekeys may omit it.
+    if kind == KeyType::Pairwise || protection.is_some() || rsnxe.is_some() {
+        rsn_ensure!(
+            protection == Some(a_protection.ie()) && rsnxe == a_protection.rsnxe(),
+            Error::InvalidKeyDataProtection
+        );
+    }
+    Ok(gtk)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
-    use wlan_common::ie::rsn::{akm, cipher};
-    use wlan_common::organization::Oui;
+    use crate::{Association, Cipher, Mode, Pmk};
+    use alloc::vec::Vec;
 
-    #[test]
-    fn test_complex_key_data() {
-        #[rustfmt::skip]
-        let buf = [
-            // GTK KDE
-            0xDD,
-            14, // Length
-            0x00, 0x0F, 0xAC, // OUI
-            1, // Data Type
-            5, // GTK Info
-            0, // Reserved
-            1, 2, 3, 4, 5, 6, 7, 8, // GTK (8 bytes)
-            // Unsupported IE
-            99, 6, 1, 2, 3, 4, 5, 6,
-            // 1st RSN Element
-            48, 6, // IE Header
-            1, 1, // Version
-            1, 2, 3, 4, // Group Data Cipher
-            // Unsupported KDE (wrong OUI)
-            0xDD, 14, 0x01, 0x0F, 0xAC,
-            1, // Data Type
-            5, 0, 1, 2, 3, 4, 5, 6, 7, 8,
-            // 2nd RSN Element
-            48, 6, // IE Header
-            9, 0, // Version
-            0x00, 0x0F, 0xAC, 1, // Group Data Cipher
-            // Unsupported IE
-            200, 2, 1, 3,
-            // 4 bytes padding
-            0xDD, 0, 0, 0,
-        ];
-        let result = extract_elements(&buf[..]);
-        assert!(result.is_ok(), "Error: {:?}", result);
-
-        let elements = result.unwrap();
-        assert_eq!(elements.len(), 7);
-
-        let mut pos = 0;
-        for e in elements {
-            match e {
-                Element::Gtk(hdr, kde) => {
-                    assert_eq!(pos, 0);
-                    assert_eq!(hdr.type_, 0xDD);
-                    assert_eq!(hdr.len, 14);
-                    assert_eq!(hdr.oui, Oui::DOT11);
-                    assert_eq!(hdr.data_type, 1);
-                    assert_eq!(kde.info.value(), 5);
-                    assert_eq!(&kde.gtk[..], &[1, 2, 3, 4, 5, 6, 7, 8][..]);
-                }
-                Element::UnsupportedIe(id, len) => match pos {
-                    1 => {
-                        assert_eq!(id, 99);
-                        assert_eq!(len, 6);
-                    }
-                    5 => {
-                        assert_eq!(id, 200);
-                        assert_eq!(len, 2);
-                    }
-                    other => panic!("unexpected IE position: {}", other),
-                },
-                Element::Rsne(rsne) => match pos {
-                    2 => {
-                        assert_eq!(rsne.len(), 8);
-                        assert_eq!(rsne.version, 257);
-                        assert!(rsne.group_data_cipher_suite.is_some());
-                        let cipher = rsne.group_data_cipher_suite.unwrap();
-                        assert_eq!(cipher.suite_type, 4);
-                        let oui = Oui::new([1, 2, 3]);
-                        assert_eq!(cipher.oui, oui);
-                    }
-                    4 => {
-                        assert_eq!(rsne.len(), 8);
-                        assert_eq!(rsne.version, 9);
-                        assert!(rsne.group_data_cipher_suite.is_some());
-                        let cipher = rsne.group_data_cipher_suite.unwrap();
-                        assert_eq!(cipher.suite_type, 1);
-                        assert_eq!(cipher.oui, Oui::DOT11);
-                    }
-                    other => panic!("unexpected IE position: {}", other),
-                },
-                Element::UnsupportedKde(hdr) => {
-                    assert_eq!(pos, 3);
-                    assert_eq!(hdr.type_, 0xDD);
-                    assert_eq!(hdr.len, 14);
-                    let oui = Oui::new([0x01, 0x0F, 0xAC]);
-                    assert_eq!(hdr.oui, oui);
-                    assert_eq!(hdr.data_type, 1);
-                }
-                Element::Padding => assert_eq!(pos, 6),
-                _ => panic!("Unexpected element in key data"),
-            }
-            pos += 1;
-        }
+    fn elements(data: &[u8]) -> Result<Vec<Element<'_>>, Error> {
+        extract_elements(data).collect()
     }
 
     #[test]
@@ -187,12 +130,12 @@ mod tests {
         let buf = [
             10, 14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, // Unsupported IE
         ];
-        let result = extract_elements(&buf[..]);
+        let result = elements(&buf);
         assert!(result.is_ok(), "Error: {:?}", result);
 
         let elements = result.unwrap();
         assert_eq!(elements.len(), 1);
-        assert_eq!(elements.into_iter().next(), Some(Element::UnsupportedIe(10, 14)));
+        assert_eq!(elements.into_iter().next(), Some(Element::UnsupportedIe));
     }
 
     #[test]
@@ -202,14 +145,14 @@ mod tests {
             10, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, // Unsupported IE
             0xDD, // 1 byte padding
         ];
-        let result = extract_elements(&buf[..]);
+        let result = elements(&buf);
         assert!(result.is_ok(), "Error: {:?}", result);
 
         let elements = result.unwrap();
         assert_eq!(elements.len(), 2);
 
         for e in elements {
-            assert_matches!(e, Element::UnsupportedIe(10, 13) | Element::Padding);
+            assert!(matches!(e, Element::UnsupportedIe | Element::Padding));
         }
     }
 
@@ -220,14 +163,14 @@ mod tests {
             20, 6, 1, 2, 3, 4, 5, 6, // Unsupported IE
             0xdd, 0, 0, 0, 0, 0, 0, 0, // 8 bytes padding
         ];
-        let result = extract_elements(&buf[..]);
+        let result = elements(&buf);
         assert!(result.is_ok(), "Error: {:?}", result);
 
         let elements = result.unwrap();
         assert_eq!(elements.len(), 2);
 
         for e in elements {
-            assert_matches!(e, Element::UnsupportedIe(20, 6) | Element::Padding);
+            assert!(matches!(e, Element::UnsupportedIe | Element::Padding));
         }
     }
 
@@ -244,28 +187,21 @@ mod tests {
             0, // Reserved
             1, 2, 3, 4, 5, 6, 7, 8, // GTK (8 bytes)
         ];
-        let result = extract_elements(&buf[..]);
+        let result = elements(&buf);
         assert!(result.is_ok(), "Error: {:?}", result);
 
         let elements = result.unwrap();
         assert_eq!(elements.len(), 1);
 
-        for e in elements {
-            assert_matches!(e, Element::Gtk(hdr, kde) => {
-                assert_eq!(
-                    hdr,
-                    kde::Header { type_: 0xDD, len: 14, oui: Oui::DOT11, data_type: 1 }
-                );
-                assert_eq!(kde.info.value(), 5);
-                assert_eq!(&kde.gtk[..], &[1, 2, 3, 4, 5, 6, 7, 8][..]);
-            });
-        }
+        let [Element::Gtk(kde)] = &elements[..] else { panic!("expected GTK") };
+        assert_eq!(kde.info.key_id(), 1);
+        assert_eq!(kde.gtk, &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
     fn test_long_gtk() {
         #[rustfmt::skip]
-        let buf = [
+        let mut buf = [
             // GTK KDE
             0xDD,
             22, // Length
@@ -275,25 +211,17 @@ mod tests {
             0, // Reserved
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // GTK (16 bytes)
         ];
-        let result = extract_elements(&buf[..]);
-        assert!(result.is_ok(), "Error: {:?}", result);
-
-        let elements = result.unwrap();
-        assert_eq!(elements.len(), 1);
-
-        for e in elements {
-            assert_matches!(e, Element::Gtk(hdr, kde) => {
-                assert_eq!(
-                    hdr,
-                    kde::Header { type_: 0xDD, len: 22, oui: Oui::DOT11, data_type: 1 }
-                );
-                assert_eq!(kde.info.value(), 200);
-                assert_eq!(
-                    &kde.gtk[..],
-                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16][..]
-                );
-            });
-        }
+        // f33 accepted 200 as GTK Info. The PSK profile checks the
+        // reserved bits and the entire reserved byte before taking the key.
+        assert!(elements(&buf).is_err());
+        buf[6] = 0;
+        buf[7] = 1;
+        assert!(elements(&buf).is_err());
+        buf[7] = 0;
+        let elements = elements(&buf).unwrap();
+        let [Element::Gtk(kde)] = &elements[..] else { panic!("expected GTK") };
+        assert_eq!(kde.info.key_id(), 0);
+        assert_eq!(kde.gtk, &buf[8..]);
     }
 
     #[test]
@@ -311,43 +239,34 @@ mod tests {
             // AKM list
             0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
         ];
-        let result = extract_elements(&buf[..]);
-        assert!(result.is_ok(), "Error: {:?}", result);
-
-        let elements = result.unwrap();
-        assert_eq!(elements.len(), 1);
-
-        for e in elements {
-            assert_matches!(e, Element::LegacyWpa1(wpa_ie) => {
-                assert_eq!(
-                    wpa_ie.multicast_cipher,
-                    cipher::Cipher { oui: Oui::MSFT, suite_type: cipher::TKIP }
-                );
-                assert_eq!(
-                    wpa_ie.unicast_cipher_list,
-                    vec![cipher::Cipher { oui: Oui::MSFT, suite_type: cipher::TKIP }]
-                );
-                assert_eq!(
-                    wpa_ie.akm_list,
-                    vec![akm::Akm { oui: Oui::MSFT, suite_type: akm::PSK }]
-                );
-            });
-        }
+        assert_eq!(elements(&buf).unwrap(), [Element::LegacyWpa1(&buf)]);
     }
 
     #[test]
     fn test_parse_rsnxe() {
         let buf = [244, 1, 0x20];
-        let elements = extract_elements(&buf[..]).expect("Error extracting elements");
-        let mut expected_octet_1 = RsnxeOctet1(0);
-        expected_octet_1.set_sae_hash_to_element(true);
-        assert_eq!(elements, vec![Element::Rsnxe(expected_octet_1)]);
+        assert_eq!(elements(&buf).unwrap(), [Element::Rsnxe(&buf)]);
     }
 
     #[test]
-    fn test_parse_empty_rsnxe() {
-        let buf = [244, 0];
-        let elements = extract_elements(&buf[..]).expect("Error extracting elements");
-        assert_eq!(elements, vec![Element::UnsupportedIe(244, 0)]);
+    fn short_kde_cannot_borrow_bytes_past_its_length() {
+        let mode = Mode::Wpa2(Cipher::Ccmp128);
+        let ap = Association::new(mode, [2; 6], [4; 6], Pmk::new([0; 32]), mode.station_ie(), None)
+            .unwrap();
+        // The buffer always contains a complete GTK. Limit the declared
+        // element to a partial OUI, selector, GTK header or key instead.
+        let mut kde = [0xa5; 24];
+        kde[..8].copy_from_slice(&[kde::TYPE, 22, 0, 15, 172, 1, 1, 0]);
+        let gtk = extract_gtk(&kde, &ap.negotiated_protection, &ap.protection, KeyType::Group)
+            .unwrap()
+            .unwrap();
+        assert_eq!((gtk.info.key_id(), gtk.gtk), (1, &kde[8..]));
+        for declared in 0..22 {
+            kde[1] = declared;
+            assert!(matches!(
+                extract_gtk(&kde, &ap.negotiated_protection, &ap.protection, KeyType::Group),
+                Err(Error::InvalidKeyDataContent)
+            ));
+        }
     }
 }

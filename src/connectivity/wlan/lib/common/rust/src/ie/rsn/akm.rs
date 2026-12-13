@@ -5,43 +5,14 @@
 use super::suite_selector;
 use crate::ie::rsn::suite_selector::OUI;
 use crate::organization::Oui;
-use std::fmt;
-
-macro_rules! return_none_if_unknown_algo {
-    ($e:expr) => {
-        if !$e.has_known_algorithm() {
-            return None;
-        }
-    };
-}
+use core::fmt;
 
 // IEEE Std 802.11-2016, 9.4.2.25.3, Table 9-133
-// 0 - Reserved.
-pub const EAP: u8 = 1;
 pub const PSK: u8 = 2;
-pub const FT_EAP: u8 = 3;
-pub const FT_PSK: u8 = 4;
-pub const EAP_SHA256: u8 = 5;
-pub const PSK_SHA256: u8 = 6;
-pub const TDLS: u8 = 7;
-pub const SAE: u8 = 8;
-pub const FT_SAE: u8 = 9;
-pub const AP_PEERKEY: u8 = 10;
-pub const EAP_SUITEB: u8 = 11;
-pub const EAP_SUITEB_SHA384: u8 = 12;
-pub const FT_EAP_SHA384: u8 = 13;
-// 14-17 - Reserved.
-pub const OWE: u8 = 18;
-// 19-255 - Reserved.
 
-// Shorthands for the most commonly constructed akm suites
-pub const AKM_EAP: Akm = Akm::new_dot11(EAP);
 pub const AKM_PSK: Akm = Akm::new_dot11(PSK);
-pub const AKM_FT_PSK: Akm = Akm::new_dot11(FT_PSK);
-pub const AKM_SAE: Akm = Akm::new_dot11(SAE);
-pub const AKM_OWE: Akm = Akm::new_dot11(OWE);
 
-#[derive(PartialOrd, PartialEq, Eq, Clone)]
+#[derive(PartialOrd, PartialEq, Eq, Clone, Copy)]
 pub struct Akm {
     pub oui: Oui,
     pub suite_type: u8,
@@ -56,12 +27,8 @@ impl Akm {
 
     /// Only AKMs specified in IEEE 802.11-2016, 9.4.2.25.4, Table 9-133 have known algorithms.
     pub fn has_known_algorithm(&self) -> bool {
-        if self.is_reserved() || self.is_vendor_specific() {
-            // Support MSFT PSK for WPA1
-            self.oui == Oui::MSFT && self.suite_type == PSK
-        } else {
-            self.suite_type != 7 && self.suite_type != 10
-        }
+        // Support MSFT PSK for WPA1 as well as 802.11 PSK.
+        (!self.is_vendor_specific() || self.oui == Oui::MSFT) && self.suite_type == PSK
     }
 
     pub fn is_vendor_specific(&self) -> bool {
@@ -69,99 +36,9 @@ impl Akm {
         !self.oui.eq(&OUI)
     }
 
-    pub fn is_reserved(&self) -> bool {
-        // IEEE 802.11-2016, 9.4.2.25.4, Table 9-133
-        // The AKM is reserved if it has an IEEE 802.11 OUI and the suite is **not** defined above.
-        !((EAP..=FT_EAP_SHA384).contains(&self.suite_type)
-            || self.suite_type == OWE
-            || self.is_vendor_specific())
-    }
-
+    // IEEE 802.11-2024, 12.7.3, Table 12-11
     pub fn mic_bytes(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.3, Table 12-11
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types + integrity algo.
-        match self.suite_type {
-            1..=11 | 18 => Some(16),
-            12 | 13 => Some(24),
-            _ => None,
-        }
-    }
-
-    pub fn kck_bytes(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.3, Table 12-11
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types + integrity algo.
-        match self.suite_type {
-            1..=11 | 18 => Some(16),
-            12 | 13 => Some(24),
-            _ => None,
-        }
-    }
-
-    pub fn kek_bytes(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.3, Table 12-11
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types + integrity algo.
-        match self.suite_type {
-            1..=11 | 18 => Some(16),
-            12 | 13 => Some(32),
-            _ => None,
-        }
-    }
-
-    pub fn pmk_bytes(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.1.3
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types.
-        match self.suite_type {
-            1..=11 | 13 | 18 => Some(32),
-            12 => Some(48),
-            _ => None,
-        }
-    }
-
-    #[deprecated(note = "use `kck_bytes` instead")]
-    pub fn kck_bits(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.3, Table 12-11
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types + integrity algo.
-        match self.suite_type {
-            1..=11 | 18 => Some(128),
-            12 | 13 => Some(192),
-            _ => None,
-        }
-    }
-
-    #[deprecated(note = "use `kek_bytes` instead")]
-    pub fn kek_bits(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.3, Table 12-11
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types + integrity algo.
-        match self.suite_type {
-            1..=11 | 18 => Some(128),
-            12 | 13 => Some(256),
-            _ => None,
-        }
-    }
-
-    #[deprecated(note = "use `pmk_bytes` instead")]
-    pub fn pmk_bits(&self) -> Option<u16> {
-        return_none_if_unknown_algo!(self);
-
-        // IEEE 802.11-2024, 12.7.1.3
-        // TODO(https://fxbug.dev/464050097): Update this for other suite types.
-        match self.suite_type {
-            1..=11 | 13 | 18 => Some(256),
-            12 => Some(384),
-            _ => None,
-        }
+        self.has_known_algorithm().then_some(16)
     }
 }
 
@@ -188,7 +65,6 @@ mod tests {
         let psk = AKM_PSK;
         assert!(!psk.is_vendor_specific());
         assert!(psk.has_known_algorithm());
-        assert!(!psk.is_reserved());
     }
 
     #[test]
@@ -196,6 +72,5 @@ mod tests {
         let psk = Akm { oui: Oui::MSFT, suite_type: PSK };
         assert!(psk.is_vendor_specific());
         assert!(psk.has_known_algorithm());
-        assert!(!psk.is_reserved());
     }
 }

@@ -4,26 +4,26 @@
 
 pub mod exchange;
 pub mod gtk;
-pub mod igtk;
 pub mod pmk;
 pub mod ptk;
 
 pub use pmk::Pmk;
 
-use mundane::bytes;
+use subtle::ConstantTimeEq;
 
 pub trait Tk {
     fn tk(&self) -> &[u8];
 
     fn eq_tk(&self, other: &impl Tk) -> bool {
         // Constant-time equivalence is used to prevent timing attacks.
-        bytes::constant_time_eq(self.tk(), other.tk())
+        bool::from(self.tk().ct_eq(other.tk()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use hex::FromHex;
 
     #[derive(Clone)]

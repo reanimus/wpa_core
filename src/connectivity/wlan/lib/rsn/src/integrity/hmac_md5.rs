@@ -2,41 +2,34 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::Error;
-use crate::integrity::Algorithm;
+use super::Algorithm;
+use crate::eapol::MIC_LEN;
 use hmac::{KeyInit as _, Mac as _};
 
 pub struct HmacMd5;
 
-impl HmacMd5 {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 impl Algorithm for HmacMd5 {
-    fn compute(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+    fn compute(&self, key: &[u8], data: &[u8]) -> [u8; MIC_LEN] {
         let mut hmac = hmac::Hmac::<md5::Md5>::new_from_slice(key).expect("construct new HmacMd5");
         hmac.update(data);
-        let bytes: [u8; 16] = hmac.finalize().into_bytes().into();
-        Ok(bytes.into())
+        hmac.finalize().into_bytes().into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use hex::FromHex;
 
     fn run_test_case(key: &[u8], data: &[u8], expected_hex: &str) {
         let hmac_md5 = HmacMd5 {};
         let result = hmac_md5.compute(key, data);
-        assert!(result.is_ok());
 
         let expected = Vec::from_hex(expected_hex).unwrap();
-        assert_eq!(expected, result.unwrap());
+        assert_eq!(&expected[..MIC_LEN], result);
 
-        assert!(hmac_md5.verify(key, data, &expected[..]));
+        assert!(hmac_md5.verify(key, data, &expected[..MIC_LEN]));
     }
 
     // RFC 2202, Test Case 1
@@ -109,10 +102,11 @@ mod tests {
         let data = "Hi There".as_bytes();
         let expected = Vec::from_hex("9294727a3638bb1c13f48ef8158bfc9d").unwrap();
         let hmac_md5 = HmacMd5 {};
-        let result = hmac_md5.verify(&key[..], data, &expected[..]);
+        let result = hmac_md5.verify(&key[..], data, &expected[..MIC_LEN]);
         assert!(result);
+        assert!(!hmac_md5.verify(&key[..], data, &expected[..MIC_LEN - 1]));
         let not_expected = Vec::from_hex("deadbeef3638bb1c13f48ef8158bfc9d").unwrap();
-        let result = hmac_md5.verify(&key[..], data, &not_expected[..]);
+        let result = hmac_md5.verify(&key[..], data, &not_expected[..MIC_LEN]);
         assert!(!result);
     }
 }

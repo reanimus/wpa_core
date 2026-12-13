@@ -2,112 +2,83 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{Error, prf};
-use anyhow::ensure;
-use ieee80211::MacAddr;
-use mundane::hash::Sha256;
-use std::cmp::{max, min};
-use wlan_common::ie::rsn::akm::{self, Akm};
-use wlan_common::ie::rsn::cipher::Cipher;
-use wlan_fcg_crypto::hmac_utils;
+use crate::ie::rsn::akm::Akm;
+use crate::ie::rsn::cipher::Cipher;
+use crate::wlan_rsn::{Error, prf, rsn_ensure};
+use core::cmp::{max, min};
+use zeroize::{Zeroize, Zeroizing};
+
+type MacAddr = [u8; 6];
+
+// PSK uses 128-bit KCK and KEK for both supported pairwise ciphers.
+const KCK_LEN: usize = 16;
+const KEK_LEN: usize = 16;
 
 /// A PTK is derived from a PMK and provides access to the PTK's key-hierarchy which yields a KEK,
 /// KCK, and TK, used for EAPOL frame protection, integrity check and unicast frame protection
 /// respectively.
-#[derive(Debug, Clone, PartialEq)]
 pub struct Ptk {
-    pub ptk: Vec<u8>,
-    kck_len: usize,
-    kek_len: usize,
-    tk_len: usize,
-    pub cipher: Cipher,
-    // TODO(hahnr): Add TKIP Tx/Rx MIC support (IEEE 802.11-2016, 12.8.1).
+    ptk: Zeroizing<[u8; 64]>,
+    tk_len: u8,
 }
 
 impl Ptk {
-    pub fn from_ptk(ptk: Vec<u8>, akm: &Akm, cipher: Cipher) -> Result<Self, anyhow::Error> {
-        let kck_len = akm.kck_bytes().ok_or(Error::PtkHierarchyUnsupportedAkmError)? as usize;
-        let kek_len = akm.kek_bytes().ok_or(Error::PtkHierarchyUnsupportedAkmError)? as usize;
-        let tk_len: usize =
-            cipher.tk_bytes().ok_or(Error::PtkHierarchyUnsupportedCipherError)?.into();
-        ensure!(kck_len + kek_len + tk_len == ptk.len(), "invalid ptk length");
-        Ok(Ptk { ptk, kck_len, kek_len, tk_len, cipher })
-    }
-
-    // Remove once AKM *_bits() are replaced with *_len() calls.
-    #[allow(deprecated)]
     // IEEE 802.11-2016, 12.7.1.3
     pub fn new(
         pmk: &[u8],
         aa: &MacAddr,
         spa: &MacAddr,
-        anonce: &[u8],
-        snonce: &[u8],
+        anonce: &[u8; 32],
+        snonce: &[u8; 32],
         akm: &Akm,
         cipher: Cipher,
-    ) -> Result<Ptk, anyhow::Error> {
-        ensure!(anonce.len() == 32 && snonce.len() == 32, Error::InvalidNonceSize(anonce.len()));
+    ) -> Result<Ptk, Error> {
+        rsn_ensure!(akm.has_known_algorithm(), Error::PtkHierarchyUnsupportedAkmError);
+        rsn_ensure!(pmk.len() == 32, Error::PtkHierarchyInvalidPmkError);
 
-        let pmk_len = akm
-            .pmk_bits()
-            .map(|bits| (bits / 8) as usize)
-            .ok_or(Error::PtkHierarchyUnsupportedAkmError)?;
-        ensure!(pmk.len() == pmk_len, Error::PtkHierarchyInvalidPmkError);
-
-        let kck_bits = akm.kck_bits().ok_or(Error::PtkHierarchyUnsupportedAkmError)?;
-        let kek_bits = akm.kek_bits().ok_or(Error::PtkHierarchyUnsupportedAkmError)?;
         let tk_bits = cipher.tk_bits().ok_or(Error::PtkHierarchyUnsupportedCipherError)?;
-        let prf_bits = kck_bits + kek_bits + tk_bits;
+        let prf_bits = (KCK_LEN + KEK_LEN) * 8 + usize::from(tk_bits);
 
         // data length = 6 (aa) + 6 (spa) + 32 (anonce) + 32 (snonce)
-        let mut data: [u8; 76] = [0; 76];
-        data[0..6].copy_from_slice(&min(aa.as_slice(), spa.as_slice())[..]);
-        data[6..12].copy_from_slice(&max(aa.as_slice(), spa.as_slice())[..]);
-        data[12..44].copy_from_slice(&min(anonce, snonce)[..]);
-        data[44..].copy_from_slice(&max(anonce, snonce)[..]);
+        let mut data = Zeroizing::new([0u8; 76]);
+        data[0..6].copy_from_slice(min(aa, spa));
+        data[6..12].copy_from_slice(max(aa, spa));
+        data[12..44].copy_from_slice(min(anonce, snonce));
+        data[44..].copy_from_slice(max(anonce, snonce));
 
-        // IEEE 802.11-2024, 9.4.2.23.3, Table 9-190 - See the key derivation type column.
         // Derive the PTK from the PMK, providing access to the KEK, KCK and TK.
-        let ptk_bytes = match akm.suite_type {
-            akm::SAE | akm::OWE => hmac_utils::kdf_hash_length::<Sha256>(
-                pmk,
-                "Pairwise key expansion",
-                &data,
-                prf_bits as usize,
-            ),
-            _ => prf::prf(pmk, "Pairwise key expansion", &data, prf_bits as usize)?,
-        };
-        let ptk = Ptk {
-            ptk: ptk_bytes,
-            kck_len: (kck_bits / 8) as usize,
-            kek_len: (kek_bits / 8) as usize,
-            tk_len: (tk_bits / 8) as usize,
-            cipher,
-        };
-        Ok(ptk)
+        let mut ptk = Zeroizing::new([0; 64]);
+        prf::prf(pmk, "Pairwise key expansion", &data[..], prf_bits, &mut ptk[..])?;
+        let tk_len =
+            u8::try_from(tk_bits / 8).map_err(|_| Error::PtkHierarchyUnsupportedCipherError)?;
+        Ok(Ptk { ptk, tk_len })
     }
 
     pub fn kck(&self) -> &[u8] {
-        &self.ptk[0..self.kck_len]
+        &self.ptk[0..KCK_LEN]
     }
 
-    pub fn kek(&self) -> &[u8] {
-        let start = self.kck_len;
-        &self.ptk[start..start + self.kek_len]
+    pub fn kek(&self) -> &[u8; KEK_LEN] {
+        self.ptk[KCK_LEN..KCK_LEN + KEK_LEN].try_into().expect("fixed PSK KEK size")
     }
 
     pub fn tk(&self) -> &[u8] {
-        let start = self.kck_len + self.kek_len;
-        &self.ptk[start..start + self.tk_len]
+        let start = KCK_LEN + KEK_LEN;
+        &self.ptk[start..start + usize::from(self.tk_len)]
+    }
+
+    pub fn clear_tk(&mut self) {
+        self.ptk[KCK_LEN + KEK_LEN..].zeroize();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ie::rsn::akm::PSK;
+    use crate::ie::rsn::cipher::{CCMP_128, TKIP};
+    use alloc::vec::Vec;
     use hex::FromHex;
-    use wlan_common::ie::rsn::akm::PSK;
-    use wlan_common::ie::rsn::cipher::{CCMP_128, TKIP};
 
     struct TestData {
         pmk: Vec<u8>,
@@ -121,8 +92,8 @@ mod tests {
     fn ieee_test_data() -> TestData {
         let pmk = Vec::from_hex("0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af")
             .unwrap();
-        let aa = MacAddr::from(<[u8; 6]>::from_hex("a0a1a1a3a4a5").unwrap());
-        let spa = MacAddr::from(<[u8; 6]>::from_hex("b0b1b2b3b4b5").unwrap());
+        let aa = MacAddr::from_hex("a0a1a1a3a4a5").unwrap();
+        let spa = MacAddr::from_hex("b0b1b2b3b4b5").unwrap();
         let anonce = <[u8; 32]>::from_hex(
             "e0e1e2e3e4e5e6e7e8e9f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405",
         )
@@ -134,7 +105,7 @@ mod tests {
         TestData { pmk, aa, spa, anonce, snonce }
     }
 
-    fn new_ptk(data: &TestData, akm_suite: u8, cipher_suite: u8) -> Result<Ptk, anyhow::Error> {
+    fn new_ptk(data: &TestData, akm_suite: u8, cipher_suite: u8) -> Result<Ptk, Error> {
         let akm = Akm::new_dot11(akm_suite);
         let cipher = Cipher::new_dot11(cipher_suite);
         Ptk::new(&data.pmk[..], &data.aa, &data.spa, &data.anonce, &data.snonce, &akm, cipher)
@@ -145,7 +116,7 @@ mod tests {
     fn test_pairwise_key_hierarchy_ccmp() {
         let data = ieee_test_data();
         let ptk_result = new_ptk(&data, PSK, CCMP_128);
-        assert_eq!(ptk_result.is_ok(), true);
+        assert!(ptk_result.is_ok());
 
         // IEEE Std 802.11-2016, J.7.2, Table J-14
         let expected_kck = Vec::from_hex("379f9852d0199236b94e407ce4c00ec8").unwrap();
@@ -162,7 +133,7 @@ mod tests {
     fn test_pairwise_key_hierarchy_tkip() {
         let data = ieee_test_data();
         let ptk_result = new_ptk(&data, PSK, TKIP);
-        assert_eq!(ptk_result.is_ok(), true);
+        assert!(ptk_result.is_ok());
 
         // IEEE Std 802.11-2016, J.7.3, Table J-15
         let expected_kck = Vec::from_hex("379f9852d0199236b94e407ce4c00ec8").unwrap();
@@ -181,20 +152,37 @@ mod tests {
         let mut data = ieee_test_data();
         data.pmk.remove(0); // Invalidate PMK.
         let ptk_result = new_ptk(&data, PSK, CCMP_128);
-        assert_eq!(ptk_result.is_err(), true);
+        assert!(ptk_result.is_err());
     }
 
     #[test]
     fn test_pairwise_key_hierarchy_unsupported_akm() {
         let data = ieee_test_data();
         let ptk_result = new_ptk(&data, 200, CCMP_128);
-        assert_eq!(ptk_result.is_err(), true);
+        assert!(ptk_result.is_err());
     }
 
     #[test]
     fn test_pairwise_key_hierarchy_unsupported_cipher() {
         let data = ieee_test_data();
         let ptk_result = new_ptk(&data, PSK, 200);
-        assert_eq!(ptk_result.is_err(), true);
+        assert!(ptk_result.is_err());
+    }
+
+    #[test]
+    fn address_and_nonce_order_are_independent_and_tk_can_be_cleared() {
+        let mut data = ieee_test_data();
+        for cipher in [CCMP_128, TKIP] {
+            let ptk = new_ptk(&data, PSK, cipher).unwrap();
+            core::mem::swap(&mut data.aa, &mut data.spa);
+            assert_eq!(ptk.ptk, new_ptk(&data, PSK, cipher).unwrap().ptk);
+            core::mem::swap(&mut data.anonce, &mut data.snonce);
+            let mut reversed = new_ptk(&data, PSK, cipher).unwrap();
+            assert_eq!(ptk.ptk, reversed.ptk);
+            reversed.clear_tk();
+            assert!(reversed.tk().iter().all(|&b| b == 0));
+            assert_eq!(reversed.kck(), ptk.kck());
+            assert_eq!(reversed.kek(), ptk.kek());
+        }
     }
 }

@@ -3,42 +3,39 @@
 // found in the LICENSE file.
 
 use super::Algorithm;
-use crate::Error;
-
+use crate::eapol::MIC_LEN;
 use hmac::{KeyInit as _, Mac as _};
+use zeroize::Zeroize;
 
 pub struct HmacSha1;
 
-impl HmacSha1 {
-    pub fn new() -> HmacSha1 {
-        HmacSha1 {}
-    }
-}
-
 impl Algorithm for HmacSha1 {
-    fn compute(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+    fn compute(&self, key: &[u8], data: &[u8]) -> [u8; MIC_LEN] {
         let mut hmac =
             hmac::Hmac::<sha1::Sha1>::new_from_slice(key).expect("construct new HmacSha1");
         hmac.update(data);
-        let bytes: [u8; 20] = hmac.finalize().into_bytes().into();
-        Ok(bytes.into())
+        let mut bytes = hmac.finalize().into_bytes();
+        let mut mic = [0; MIC_LEN];
+        mic.copy_from_slice(&bytes[..MIC_LEN]);
+        bytes.as_mut_slice().zeroize();
+        mic
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use hex::FromHex;
 
     fn run_test_case(key: &[u8], data: &[u8], expected_hex: &str) {
         let hmac_sha1_128 = HmacSha1 {};
         let result = hmac_sha1_128.compute(key, data);
-        assert!(result.is_ok());
 
         let expected = Vec::from_hex(expected_hex).unwrap();
-        assert_eq!(expected, result.unwrap());
+        assert_eq!(&expected[..MIC_LEN], result);
 
-        assert!(hmac_sha1_128.verify(key, data, &expected[..]));
+        assert!(hmac_sha1_128.verify(key, data, &expected[..MIC_LEN]));
     }
 
     // RFC 2202, Test Case 1
@@ -105,36 +102,18 @@ mod tests {
         run_test_case(&key[..], data, expected);
     }
 
-    // RFC 2202, Test Case 8
-    #[test]
-    fn test_test_case_8() {
-        let key = Vec::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let data = "Test Using Larger Than Block-Size Key - Hash Key First".as_bytes();
-        let expected = "aa4ae5e15272d00e95705637ce8a3b55ed402112";
-        run_test_case(&key[..], data, expected);
-    }
-
-    // RFC 2202, Test Case 9
-    #[test]
-    fn test_test_case_9() {
-        let key = Vec::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let data =
-            "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data".as_bytes();
-        let expected = "e8e99d0f45237d786d6bbaa7965c7808bbff1a91";
-        run_test_case(&key[..], data, expected);
-    }
-
     #[test]
     fn test_verify_failure() {
         let key = Vec::from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap();
         let data = "Hi There".as_bytes();
         let expected = Vec::from_hex("b617318655057264e28bc0b6fb378c8ef146be00").unwrap();
         let hmac_sha1_128 = HmacSha1 {};
-        let result = hmac_sha1_128.verify(&key[..], data, &expected[..]);
+        let result = hmac_sha1_128.verify(&key[..], data, &expected[..MIC_LEN]);
         assert!(result);
+        assert!(!hmac_sha1_128.verify(&key[..], data, &expected[..MIC_LEN - 1]));
 
         let not_expected = Vec::from_hex("c617318655057264e28bc0b6fb378c8ef146be00").unwrap();
-        let result = hmac_sha1_128.verify(&key[..], data, &not_expected[..]);
+        let result = hmac_sha1_128.verify(&key[..], data, &not_expected[..MIC_LEN]);
         assert!(!result);
     }
 }

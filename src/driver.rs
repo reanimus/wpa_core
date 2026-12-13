@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// PSK-only coordinator adapted from wlan-rsn rsna/esssa.rs.
-use crate::eapol::{KeyFrameBuf, KeyFrameRx, MAX_EAPOL_LEN};
-use crate::handshake::{Exchange, Update};
-use crate::{Association, Cipher, InstallKey, KeyType};
+// Portable, single-owner adapter for the f33 RSNA state machines.
+use crate::eapol::{KeyFrameRx, MAX_EAPOL_LEN, MIC_LEN};
+use crate::wlan_rsn;
+use crate::{Association, InstallKey, KeyType};
 use alloc::collections::VecDeque;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
@@ -21,8 +21,9 @@ pub const RETRY_MS: u64 = 1000;
 pub const MIC_HOLD_MS: u64 = 60_000;
 /// Maximum number of EAPOL frames deferred during reassociation or driver work.
 pub const RX_CAPACITY: usize = 4;
-// f33 EssSa::push_updates counts the original M2 as attempt one.
-const MAX_KEY_FRAME_ATTEMPTS: u8 = 3;
+
+#[path = "connectivity/wlan/lib/sme/src/client/state/mod.rs"]
+mod state;
 
 /// The platform could not supply a fresh nonce.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -189,17 +190,6 @@ struct Packet {
     len: usize,
 }
 
-enum Command {
-    Tx(KeyFrameBuf),
-    Key(InstallKey),
-}
-
-struct Retry {
-    frame: KeyFrameBuf,
-    attempts: u8,
-    since: u64,
-}
-
 #[derive(PartialEq, Eq)]
 enum Phase {
     Roaming,
@@ -209,99 +199,38 @@ enum Phase {
 
 struct Session {
     id: AssociationId,
-    exchange: Exchange,
+    supplicant: wlan_rsn::Supplicant,
     started: u64,
     phase: Phase,
-    pairwise_submitted: bool,
     reporting: bool,
     sequence: u64,
     pending_since: u64,
-    commands: [Option<Command>; 3],
-    retry: Option<Retry>,
 }
 
 impl Session {
     fn pending(&self) -> Option<(ActionId, Action<'_>)> {
-        let action = match self.commands[0].as_ref()? {
-            Command::Tx(frame) => Action::Transmit(frame.as_bytes()),
-            Command::Key(key) => Action::Install(key),
-        };
-        Some((
-            ActionId {
-                association: self.id,
-                sequence: self.sequence,
-            },
-            action,
-        ))
+        let action = self.supplicant.pending()?;
+        Some((ActionId { association: self.id, sequence: self.sequence }, action))
     }
 
     fn process(
         &mut self,
-        frame: &KeyFrameRx<'_>,
+        frame: KeyFrameRx<&[u8]>,
         source: &mut impl NonceSource,
         now: u64,
     ) -> Result<Disposition, Failure> {
-        debug_assert!(self.commands[0].is_none());
-        let Some(update) = self.exchange.on_eapol_key_frame(frame, source)? else {
-            return Ok(Disposition::Discarded);
-        };
-        self.retry = None;
-        self.pending_since = now;
-        // All actions for one input fit statically. M4 precedes pairwise
-        // installation. Renewals install the GTK before the group response.
-        self.commands = match update {
-            Update::Message2(frame) => {
-                self.retry = Some(Retry {
-                    frame: frame.clone(),
-                    attempts: 1,
-                    since: now,
-                });
-                [Some(Command::Tx(frame)), None, None]
-            }
-            Update::Message4 {
-                reply,
-                pairwise,
-                group,
-            } => [
-                Some(Command::Tx(reply)),
-                pairwise.map(Command::Key),
-                group.map(Command::Key),
-            ],
-            Update::Group {
-                reply,
-                key: Some(key),
-            } => [Some(Command::Key(key)), Some(Command::Tx(reply)), None],
-            Update::Group { reply, key: None } => [Some(Command::Tx(reply)), None, None],
-        };
-        Ok(Disposition::Accepted)
+        let disposition = self.supplicant.on_eapol_frame(frame, source)?;
+        if disposition == Disposition::Accepted {
+            self.pending_since = now;
+        }
+        Ok(disposition)
     }
 
     fn confirm(&mut self, result: Submission, now: u64) -> Result<(), Failure> {
-        let current = self.commands[0].as_ref().expect("action token checked");
-        if result == Submission::Failed {
-            return Err(match current {
-                Command::Key(_) => Failure::KeyInstallation,
-                Command::Tx(_) => Failure::Transmit,
-            });
-        }
-        if let Command::Key(key) = current
-            && key.kind == KeyType::Pairwise
-        {
-            self.pairwise_submitted = true;
-        }
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or(Failure::CounterExhausted)?;
-        // Drop the completed command in place so its buffer is scrubbed
-        // before advancing the queue.
-        self.commands[0] = None;
-        self.commands.rotate_left(1);
+        self.supplicant.on_eapol_conf(result)?;
+        self.sequence = self.sequence.checked_add(1).ok_or(Failure::CounterExhausted)?;
         self.pending_since = now;
-        if let Some(retry) = &mut self.retry {
-            retry.since = now;
-        }
-        if self.reporting && self.commands[0].is_none() {
+        if self.reporting && self.supplicant.pending().is_none() {
             return Err(Failure::MichaelMicFailure);
         }
         Ok(())
@@ -328,8 +257,7 @@ impl<R: NonceSource> Supplicant<R> {
     /// Returns [`Error::Allocation`] if the deferred frame queue cannot be reserved.
     pub fn new(source: R) -> Result<Self, Error> {
         let mut rx = VecDeque::new();
-        rx.try_reserve_exact(RX_CAPACITY)
-            .map_err(|_| Error::Allocation)?;
+        rx.try_reserve_exact(RX_CAPACITY).map_err(|_| Error::Allocation)?;
         Ok(Self {
             source,
             rx,
@@ -355,65 +283,6 @@ impl<R: NonceSource> Supplicant<R> {
         self.new_session(config, Phase::Authenticating)
     }
 
-    /// Commit to an ordinary roam before requesting reassociation.
-    ///
-    /// Build `target` with the new AP's IEs and the same network credential
-    /// using [`crate::Pmk::for_ssid`]. Both associations need an SSID binding.
-    ///
-    /// Success closes the data gate, drops the old keys and invalidates `id`.
-    /// Clear driver keys and stop old traffic. Tag only the target AP's events
-    /// with the new ID. [`Self::receive`] can queue them until [`Self::confirm_roam`].
-    /// If reassociation fails, call [`Self::cancel`] with the new ID. There is
-    /// no rollback to the old keys.
-    ///
-    /// # Errors
-    ///
-    /// An expired ID, unready link, active hold or incompatible target leaves
-    /// the current link intact. Cancel it if the radio already left that AP.
-    /// Clock, deadline or counter failures return [`Error::Recovery`].
-    pub fn begin_roam(
-        &mut self,
-        id: AssociationId,
-        target: Association,
-        now: u64,
-    ) -> Result<AssociationId, Error> {
-        let valid_target = self.check_id(id)?.exchange.can_roam_to(&target);
-        self.check_start(now)?;
-        if !self.ready() {
-            return Err(Error::NotReady);
-        }
-        if !valid_target {
-            return Err(Error::InvalidRoamTarget);
-        }
-        self.new_session(target, Phase::Roaming)
-    }
-
-    /// Report a successful reassociation with the BSSID supplied by the driver.
-    /// A mismatch forces recovery. A match starts the fresh handshake and
-    /// processes queued EAPOL. Service [`Self::pending`] before waiting again.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::StaleEvent`] unless this handoff is pending. A BSSID
-    /// mismatch, timing failure or fatal queued frame returns [`Error::Recovery`].
-    pub fn confirm_roam(
-        &mut self,
-        id: AssociationId,
-        bssid: [u8; 6],
-        now: u64,
-    ) -> Result<(), Error> {
-        if self.check_id(id)?.phase != Phase::Roaming {
-            return Err(Error::StaleEvent);
-        }
-        self.advance(now)?;
-        let s = self.session.as_mut().ok_or(Error::StaleEvent)?;
-        if s.exchange.bssid() != bssid {
-            return self.fail(Failure::UnexpectedBssid);
-        }
-        s.phase = Phase::Authenticating;
-        self.drain_rx()
-    }
-
     fn check_start(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         if let Some(until) = self.hold_until_ms() {
@@ -434,15 +303,12 @@ impl<R: NonceSource> Supplicant<R> {
         self.failure = None;
         self.session = Some(Session {
             id,
-            exchange: Exchange::new(config),
+            supplicant: wlan_rsn::Supplicant::new_wpa_personal(config),
             started: self.now,
             phase,
-            pairwise_submitted: false,
             reporting: false,
             sequence: 0,
             pending_since: self.now,
-            commands: [None, None, None],
-            retry: None,
         });
         Ok(id)
     }
@@ -453,7 +319,7 @@ impl<R: NonceSource> Supplicant<R> {
         match &self.session {
             Some(s) if s.reporting => Status::ReportingMicFailure,
             Some(s) if s.phase == Phase::Roaming => Status::Roaming,
-            Some(s) if s.exchange.established() => Status::Established,
+            Some(s) if s.supplicant.is_established() => Status::Established,
             Some(_) => Status::Authenticating,
             None => self.failure.map_or(Status::Idle, Status::Failed),
         }
@@ -464,7 +330,7 @@ impl<R: NonceSource> Supplicant<R> {
     #[must_use]
     pub fn ready(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
-            s.phase == Phase::Authorized && !s.reporting && s.commands[0].is_none()
+            s.phase == Phase::Authorized && !s.reporting && s.supplicant.pending().is_none()
         }) && self.rx.is_empty()
     }
 
@@ -509,25 +375,22 @@ impl<R: NonceSource> Supplicant<R> {
         if s.reporting {
             return Ok(Disposition::Discarded);
         }
-        let Some(frame) = KeyFrameRx::parse(bytes) else {
+        let Ok(frame) = KeyFrameRx::parse(MIC_LEN, bytes) else {
             return Ok(Disposition::Discarded);
         };
-        if s.phase == Phase::Roaming || s.commands[0].is_some() {
-            if frame.validate(s.exchange.mode).is_none() {
+        if s.phase == Phase::Roaming || s.supplicant.pending().is_some() {
+            if s.supplicant.validate_for_queue(frame).is_err() {
                 return Ok(Disposition::Discarded);
             }
             if self.rx.len() == RX_CAPACITY {
                 return self.fail(Failure::RxQueueFull);
             }
-            let mut packet = Packet {
-                bytes: Zeroizing::new([0; MAX_EAPOL_LEN]),
-                len: bytes.len(),
-            };
+            let mut packet = Packet { bytes: Zeroizing::new([0; MAX_EAPOL_LEN]), len: bytes.len() };
             packet.bytes[..bytes.len()].copy_from_slice(bytes);
             self.rx.push_back(packet);
             return Ok(Disposition::Queued);
         }
-        match s.process(&frame, &mut self.source, now) {
+        match s.process(frame, &mut self.source, now) {
             Ok(d) => Ok(d),
             Err(f) => self.fail(f),
         }
@@ -557,16 +420,16 @@ impl<R: NonceSource> Supplicant<R> {
     fn drain_rx(&mut self) -> Result<(), Error> {
         let s = self.session.as_mut().ok_or(Error::StaleEvent)?;
         debug_assert!(s.phase != Phase::Roaming);
-        while s.commands[0].is_none() {
+        while s.supplicant.pending().is_none() {
             let Some(packet) = self.rx.front_mut() else {
-                if s.exchange.established() {
+                if s.supplicant.is_established() {
                     s.phase = Phase::Authorized;
                 }
                 break;
             };
-            let frame =
-                KeyFrameRx::parse(&packet.bytes[..packet.len]).expect("queued packet was parsed");
-            let outcome = s.process(&frame, &mut self.source, self.now);
+            let frame = KeyFrameRx::parse(MIC_LEN, &packet.bytes[..packet.len])
+                .expect("queued packet was parsed");
+            let outcome = s.process(frame, &mut self.source, self.now);
             packet.bytes.zeroize();
             self.rx.pop_front();
             if let Err(f) = outcome {
@@ -585,13 +448,10 @@ impl<R: NonceSource> Supplicant<R> {
     pub fn tick(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         if let Some(s) = &mut self.session
-            && s.commands[0].is_none()
-            && let Some(retry) = &mut s.retry
-            && retry.attempts < MAX_KEY_FRAME_ATTEMPTS
-            && now - retry.since >= RETRY_MS
+            && s.supplicant.pending().is_none()
+            && now - s.pending_since >= RETRY_MS
+            && s.supplicant.on_rsna_retransmission_timeout()
         {
-            retry.attempts += 1;
-            s.commands[0] = Some(Command::Tx(retry.frame.clone()));
             s.pending_since = now;
         }
         Ok(())
@@ -613,7 +473,7 @@ impl<R: NonceSource> Supplicant<R> {
         now: u64,
     ) -> Result<MichaelMicFailureOutcome, Error> {
         let s = self.check_id(id)?;
-        let applicable = s.pairwise_submitted && s.exchange.mode.cipher() == Cipher::Tkip;
+        let applicable = s.supplicant.can_report_michael_mic_failure();
         if applicable {
             // Establish the hold even if this event coincides with a timeout,
             // a second failure, or exhaustion of the report counter.
@@ -624,18 +484,13 @@ impl<R: NonceSource> Supplicant<R> {
         if !applicable || s.reporting {
             return Ok(MichaelMicFailureOutcome::Ignored);
         }
-        let report = match s.exchange.mic_failure(kind) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(MichaelMicFailureOutcome::Ignored),
-            Err(f) => return self.fail(f),
-        };
+        let has_pending = s.supplicant.pending().is_some();
+        if let Err(f) = s.supplicant.on_michael_mic_failure(kind) {
+            return self.fail(f);
+        }
         s.reporting = true;
         self.rx.clear();
-        if s.commands[0].is_some() {
-            s.commands[1] = Some(Command::Tx(report));
-            s.commands[2] = None;
-        } else {
-            s.commands[0] = Some(Command::Tx(report));
+        if !has_pending {
             s.pending_since = now;
         }
         Ok(MichaelMicFailureOutcome::Reported)
@@ -650,10 +505,7 @@ impl<R: NonceSource> Supplicant<R> {
 
     // Reject late events before they can advance the active session's clock.
     fn check_id(&self, id: AssociationId) -> Result<&Session, Error> {
-        self.session
-            .as_ref()
-            .filter(|s| s.id == id)
-            .ok_or(Error::StaleEvent)
+        self.session.as_ref().filter(|s| s.id == id).ok_or(Error::StaleEvent)
     }
 
     fn fail<T>(&mut self, reason: Failure) -> Result<T, Error> {
@@ -672,7 +524,7 @@ impl<R: NonceSource> Supplicant<R> {
             if s.phase != Phase::Authorized && now - s.started >= AUTH_TIMEOUT_MS {
                 return self.fail(Failure::AuthenticationTimeout);
             }
-            if s.commands[0].is_some() && now - s.pending_since >= CONFIRM_TIMEOUT_MS {
+            if s.supplicant.pending().is_some() && now - s.pending_since >= CONFIRM_TIMEOUT_MS {
                 return self.fail(Failure::ConfirmationTimeout);
             }
         }

@@ -2,16 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-pub mod fake_wpa_ies;
-
-use super::rsn::{akm, cipher, suite_selector};
-
-use crate::append::{Append, BufferTooSmall};
+use crate::ie::rsn::suite_selector::{SuiteList, read_suite_list, read_suite_selector};
+use crate::ie::rsn::{akm, cipher};
 use crate::organization::Oui;
-use nom::bytes::streaming::take;
-use nom::combinator::map;
-use nom::multi::length_count;
-use nom::number::streaming::le_u16;
+use nom::combinator::{map, verify};
+use nom::number::complete::le_u16;
 use nom::{IResult, Parser};
 
 // The WPA1 IE is not fully specified by IEEE. This format was derived from pcap.
@@ -33,59 +28,20 @@ pub const WPA_TYPE: u16 = 1;
 #[derive(Debug, PartialOrd, PartialEq, Eq, Clone)]
 pub struct WpaIe {
     pub multicast_cipher: cipher::Cipher,
-    pub unicast_cipher_list: Vec<cipher::Cipher>,
-    pub akm_list: Vec<akm::Akm>,
+    pub unicast_cipher_list: SuiteList<cipher::Cipher>,
+    pub akm_list: SuiteList<akm::Akm>,
 }
+
+const PSK: akm::Akm = akm::Akm { oui: OUI, suite_type: akm::PSK };
 
 impl WpaIe {
-    const FIXED_FIELDS_LENGTH: usize = 10;
-    pub fn len(&self) -> usize {
-        Self::FIXED_FIELDS_LENGTH + self.unicast_cipher_list.len() * 4 + self.akm_list.len() * 4
-    }
-
-    pub fn into_bytes(self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        self.write_into(&mut buf).unwrap();
-        buf
-    }
-
-    pub fn write_into<A: Append>(&self, buf: &mut A) -> Result<(), BufferTooSmall> {
-        if !buf.can_append(self.len()) {
-            return Err(BufferTooSmall);
+    pub fn construct_s_wpa(&self) -> Self {
+        Self {
+            multicast_cipher: self.multicast_cipher,
+            unicast_cipher_list: [self.multicast_cipher].into_iter().collect(),
+            akm_list: [PSK].into_iter().collect(),
         }
-
-        buf.append_value(&WPA_TYPE)?;
-
-        buf.append_bytes(&self.multicast_cipher.oui[..])?;
-        buf.append_value(&self.multicast_cipher.suite_type)?;
-
-        buf.append_value(&(self.unicast_cipher_list.len() as u16))?;
-        for cipher in &self.unicast_cipher_list {
-            buf.append_bytes(&cipher.oui[..])?;
-            buf.append_value(&cipher.suite_type)?;
-        }
-
-        buf.append_value(&(self.akm_list.len() as u16))?;
-        for akm in &self.akm_list {
-            buf.append_bytes(&akm.oui[..])?;
-            buf.append_value(&akm.suite_type)?;
-        }
-
-        Ok(())
     }
-}
-
-fn read_suite_selector<T>(input: &[u8]) -> IResult<&[u8], T>
-where
-    T: suite_selector::Factory<Suite = T>,
-{
-    let (i1, bytes) = take(4usize).parse(input)?;
-    let oui = Oui::new([bytes[0], bytes[1], bytes[2]]);
-    return Ok((i1, T::new(oui, bytes[3])));
-}
-
-fn parse_akm(input: &[u8]) -> IResult<&[u8], akm::Akm> {
-    read_suite_selector::<akm::Akm>(input)
 }
 
 fn parse_cipher(input: &[u8]) -> IResult<&[u8], cipher::Cipher> {
@@ -93,11 +49,16 @@ fn parse_cipher(input: &[u8]) -> IResult<&[u8], cipher::Cipher> {
 }
 
 /// Convert bytes of a WPA information element into a WpaIe representation.
-pub fn from_bytes(input: &[u8]) -> IResult<&[u8], WpaIe> {
+pub fn from_bytes(input: &[u8], selected: cipher::Cipher) -> IResult<&[u8], WpaIe> {
     map(
         // A terminated eof is not used since this IE sometimes adds extra
         // non-compliant bytes.
-        (le_u16, parse_cipher, length_count(le_u16, parse_cipher), length_count(le_u16, parse_akm)),
+        (
+            verify(le_u16, |&v| v == WPA_TYPE),
+            verify(parse_cipher, |&c| c == selected),
+            verify(read_suite_list::<cipher::Cipher>, |s: &SuiteList<_>| s.contains(&selected)),
+            verify(read_suite_list::<akm::Akm>, |s: &SuiteList<_>| s.contains(&PSK)),
+        ),
         |(_wpa_type, multicast_cipher, unicast_cipher_list, akm_list)| WpaIe {
             multicast_cipher,
             unicast_cipher_list,
@@ -110,6 +71,11 @@ pub fn from_bytes(input: &[u8]) -> IResult<&[u8], WpaIe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use alloc::{vec, vec::Vec};
+
+    const TKIP: cipher::Cipher = cipher::Cipher { oui: OUI, suite_type: cipher::TKIP };
+    const CCMP: cipher::Cipher = cipher::Cipher { oui: OUI, suite_type: cipher::CCMP_128 };
 
     #[rustfmt::skip]
     const DEFAULT_FRAME: [u8; 18] = [
@@ -138,28 +104,8 @@ mod tests {
     ];
 
     #[test]
-    fn test_write_into() {
-        let wpa_frame_bytes = WpaIe {
-            multicast_cipher: cipher::Cipher { oui: OUI, suite_type: cipher::TKIP },
-            unicast_cipher_list: vec![cipher::Cipher { oui: OUI, suite_type: cipher::TKIP }],
-            akm_list: vec![akm::Akm { oui: OUI, suite_type: akm::PSK }],
-        }
-        .into_bytes();
-        assert_eq!(&wpa_frame_bytes[..], &DEFAULT_FRAME[..]);
-    }
-
-    #[test]
-    fn test_write_into_roundtrip() {
-        let wpa_frame = from_bytes(&DEFAULT_FRAME[..]);
-        assert!(wpa_frame.is_ok());
-        let wpa_frame = wpa_frame.unwrap().1;
-        let wpa_frame_bytes = wpa_frame.into_bytes();
-        assert_eq!(&wpa_frame_bytes[..], &DEFAULT_FRAME[..]);
-    }
-
-    #[test]
     fn test_parse_correct() {
-        let wpa_frame = from_bytes(&DEFAULT_FRAME[..]);
+        let wpa_frame = from_bytes(&DEFAULT_FRAME[..], TKIP);
         assert!(wpa_frame.is_ok());
         let wpa_frame = wpa_frame.unwrap().1;
         assert_eq!(
@@ -167,10 +113,10 @@ mod tests {
             cipher::Cipher { oui: OUI, suite_type: cipher::TKIP }
         );
         assert_eq!(
-            wpa_frame.unicast_cipher_list,
-            vec![cipher::Cipher { oui: OUI, suite_type: cipher::TKIP }]
+            wpa_frame.unicast_cipher_list.as_slice(),
+            [cipher::Cipher { oui: OUI, suite_type: cipher::TKIP }]
         );
-        assert_eq!(wpa_frame.akm_list, vec![akm::Akm { oui: OUI, suite_type: akm::PSK }]);
+        assert_eq!(wpa_frame.akm_list.as_slice(), [akm::Akm { oui: OUI, suite_type: akm::PSK }]);
     }
 
     #[test]
@@ -186,8 +132,8 @@ mod tests {
             // AKM list
             0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
         ];
-        let wpa_frame = from_bytes(&bad_frame[..]);
-        assert!(!wpa_frame.is_ok());
+        let wpa_frame = from_bytes(&bad_frame[..], TKIP);
+        assert!(wpa_frame.is_err());
     }
 
     #[test]
@@ -199,13 +145,13 @@ mod tests {
             // Multicast ciph... truncated frame.
             0x00, 0x50
         ];
-        let wpa_frame = from_bytes(&bad_frame[..]);
-        assert!(!wpa_frame.is_ok());
+        let wpa_frame = from_bytes(&bad_frame[..], TKIP);
+        assert!(wpa_frame.is_err());
     }
 
     #[test]
     fn test_parse_with_extra_bytes() {
-        let wpa_frame = from_bytes(&FRAME_WITH_EXTRA_BYTES[..]);
+        let wpa_frame = from_bytes(&FRAME_WITH_EXTRA_BYTES[..], CCMP);
         assert!(wpa_frame.is_ok());
         let wpa_frame = wpa_frame.unwrap().1;
         assert_eq!(
@@ -213,9 +159,9 @@ mod tests {
             cipher::Cipher { oui: OUI, suite_type: cipher::CCMP_128 }
         );
         assert_eq!(
-            wpa_frame.unicast_cipher_list,
-            vec![cipher::Cipher { oui: OUI, suite_type: cipher::CCMP_128 }]
+            wpa_frame.unicast_cipher_list.as_slice(),
+            [cipher::Cipher { oui: OUI, suite_type: cipher::CCMP_128 }]
         );
-        assert_eq!(wpa_frame.akm_list, vec![akm::Akm { oui: OUI, suite_type: akm::PSK }]);
+        assert_eq!(wpa_frame.akm_list.as_slice(), [akm::Akm { oui: OUI, suite_type: akm::PSK }]);
     }
 }

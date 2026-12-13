@@ -2,16 +2,23 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#![cfg_attr(feature = "benchmarks", feature(test))]
-
+use crate::append::{Append, BufferTooSmall};
+use crate::buffer_reader::BufferReader;
+use crate::buffer_writer::BufferWriter;
 use core::mem;
-use log::warn;
 use thiserror::Error;
-use wlan_bitfield::bitfield;
-use wlan_common::append::{Append, BufferTooSmall};
-use wlan_common::buffer_reader::BufferReader;
 use zerocopy::byteorder::big_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, SplitByteSlice, Unaligned};
+use zeroize::Zeroizing;
+
+/// Maximum input size in bytes, including any link-layer padding.
+pub const MAX_EAPOL_LEN: usize = 512;
+pub const MIC_LEN: usize = 16;
+const HEADER_LEN: usize =
+    mem::size_of::<EapolFields>() + mem::size_of::<KeyFrameFields>() + MIC_LEN + KEY_DATA_LEN_BYTES;
+pub const MAX_KEY_DATA_LEN: usize = MAX_EAPOL_LEN - HEADER_LEN;
+// The largest station reply is message 2 with the 24-byte WPA1 element.
+const MAX_TX_LEN: usize = HEADER_LEN + 24;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -22,13 +29,14 @@ pub enum Error {
     #[error("attempted to parse the wrong frame type")]
     WrongEapolFrame,
     #[error("packet body length is {} but {} bytes are available", _0, _1)]
-    WrongPacketBodyLength(u16, u16),
-    #[error("failed to calculate mic: {}", _0)]
-    MicFunctionFailed(anyhow::Error),
+    WrongPacketBodyLength(u16, usize),
+    #[error("EAPOL frame exceeds the receive limit")]
+    FrameTooLong,
     #[error("expected mic length of {} but got a mic of length {}", _0, _1)]
     WrongMicLen(usize, usize),
     #[error("called finalize with a mic, but key_mic is false")]
     UnexpectedMic,
+    #[cfg(test)]
     #[error("called finalize without a mic, but key_mic is true")]
     ExpectedMic,
 }
@@ -36,18 +44,6 @@ pub enum Error {
 impl From<BufferTooSmall> for Error {
     fn from(_src: BufferTooSmall) -> Error {
         Error::BufferTooShort
-    }
-}
-
-pub enum Frame<B: SplitByteSlice> {
-    Key(KeyFrameRx<B>),
-    Unsupported(Ref<B, EapolFields>),
-}
-
-impl<B: SplitByteSlice> Frame<B> {
-    pub fn parse_fixed_fields(bytes: B) -> Result<Ref<B, EapolFields>, Error> {
-        let mut reader = BufferReader::new(bytes);
-        reader.read().ok_or(Error::FrameTruncated)
     }
 }
 
@@ -63,45 +59,48 @@ pub struct KeyFrameRx<B: SplitByteSlice> {
 
 impl<B: SplitByteSlice> KeyFrameRx<B> {
     pub fn parse(mic_len: usize, eapol_pdu_buf: B) -> Result<Self, Error> {
+        if eapol_pdu_buf.len() > MAX_EAPOL_LEN {
+            return Err(Error::FrameTooLong);
+        }
         let mut reader = BufferReader::new(eapol_pdu_buf);
         let eapol_fields = reader.read::<EapolFields>().ok_or(Error::FrameTruncated)?;
-        if eapol_fields.packet_body_len.get() > reader.bytes_remaining() as u16 {
-            return Err(Error::WrongPacketBodyLength(
-                eapol_fields.packet_body_len.get(),
-                reader.bytes_remaining() as u16,
-            ));
-        }
+        // Split off the declared body first. Padding cannot supply any key field,
+        // and the four-byte header is never added to an untrusted u16 length.
+        let body_len = eapol_fields.packet_body_len.get();
+        let body = reader
+            .read_bytes(usize::from(body_len))
+            .ok_or_else(|| Error::WrongPacketBodyLength(body_len, reader.bytes_remaining()))?;
+        let mut reader = BufferReader::new(body);
         match eapol_fields.packet_type {
             PacketType::KEY => {
                 let key_frame_fields = reader.read().ok_or(Error::FrameTruncated)?;
                 let key_mic = reader.read_bytes(mic_len).ok_or(Error::FrameTruncated)?;
-                let key_data_len = reader.read_unaligned::<U16>().ok_or(Error::FrameTruncated)?;
+                let key_data_len = reader.read::<U16>().ok_or(Error::FrameTruncated)?;
                 let key_data =
                     reader.read_bytes(key_data_len.get().into()).ok_or(Error::FrameTruncated)?;
-                // Some APs add additional bytes to the 802.1X body. This is odd, but doesn't break anything.
-                match reader.peek_remaining().len() {
-                    0 => (),
-                    extra => warn!(bytes = extra; "Ignoring extra bytes in eapol frame body"),
-                }
+                // As in f33, parse extra body bytes. The PSK validator requires
+                // an exact length before the frame can be queued or authenticated.
                 Ok(KeyFrameRx { eapol_fields, key_frame_fields, key_mic, key_data })
             }
             _ => Err(Error::WrongEapolFrame),
         }
     }
 
-    pub fn to_bytes(&self, clear_mic: bool) -> Vec<u8> {
-        let mut buf = Vec::new();
-        self.write_into(clear_mic, &mut buf).unwrap(); // Write to Vec never fails
-        buf.into()
+    pub fn has_exact_body_len(&self) -> bool {
+        usize::from(self.eapol_fields.packet_body_len.get())
+            == mem::size_of::<KeyFrameFields>()
+                + self.key_mic.len()
+                + KEY_DATA_LEN_BYTES
+                + self.key_data.len()
     }
 
     /// Populates buf with the underlying bytes of this keyframe.
     ///
-    /// If clear_mic is true, the MIC field will be populated with zeroes. This should be used when
+    /// If `clear_mic` is true, the MIC field will be populated with zeroes. This should be used when
     /// recalculating the frame MIC during a key exchange.
     pub fn write_into<A: Append>(&self, clear_mic: bool, buf: &mut A) -> Result<(), Error> {
         let required_size =
-            self.eapol_fields.packet_body_len.get() as usize + mem::size_of::<EapolFields>();
+            usize::from(self.eapol_fields.packet_body_len.get()) + mem::size_of::<EapolFields>();
         if !buf.can_append(required_size) {
             return Err(Error::BufferTooShort);
         }
@@ -112,33 +111,37 @@ impl<B: SplitByteSlice> KeyFrameRx<B> {
         } else {
             buf.append_bytes(self.key_mic.as_bytes())?;
         }
-        buf.append_value(&U16::new(self.key_data.len() as u16))?;
+        buf.append_value(&wire_len(self.key_data.len())?)?;
         buf.append_bytes(&self.key_data)?;
         Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct KeyFrameTx {
+pub struct KeyFrameTx<'a> {
     pub protocol_version: ProtocolVersion,
     pub key_frame_fields: KeyFrameFields,
     mic_len: usize,
-    key_data: Vec<u8>,
+    key_data: &'a [u8],
 }
 
 const KEY_DATA_LEN_BYTES: usize = 2;
 
-impl KeyFrameTx {
+fn wire_len(len: usize) -> Result<U16, Error> {
+    u16::try_from(len).map(U16::new).map_err(|_| Error::FrameTooLong)
+}
+
+impl<'a> KeyFrameTx<'a> {
     pub fn new(
         protocol_version: ProtocolVersion,
         key_frame_fields: KeyFrameFields,
-        key_data: Vec<u8>,
+        key_data: &'a [u8],
         mic_len: usize,
     ) -> Self {
         KeyFrameTx { protocol_version, key_frame_fields, mic_len, key_data }
     }
 
-    pub fn serialize(self) -> KeyFrameTxFinalizer {
+    pub fn serialize(self) -> Result<KeyFrameTxFinalizer, Error> {
         KeyFrameTxFinalizer::new(
             self.protocol_version,
             self.key_frame_fields,
@@ -148,10 +151,10 @@ impl KeyFrameTx {
     }
 }
 
-/// KeyFrameTxFinalizer stores a key frame that has been serialized into a buffer, but which may
+/// `KeyFrameTxFinalizer` stores a key frame that has been serialized into a buffer, but which may
 /// still require the addition of a MIC before it can be transmitted.
 pub struct KeyFrameTxFinalizer {
-    buf: Vec<u8>,
+    buf: KeyFrameBuf,
     mic_offset: Option<usize>,
     mic_len: usize,
 }
@@ -160,46 +163,50 @@ impl KeyFrameTxFinalizer {
     fn new(
         version: ProtocolVersion,
         key_frame_fields: KeyFrameFields,
-        key_data: Vec<u8>,
+        key_data: &[u8],
         mic_len: usize,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        if mic_len != MIC_LEN {
+            return Err(Error::WrongMicLen(MIC_LEN, mic_len));
+        }
+        if key_data.len() > MAX_TX_LEN - HEADER_LEN {
+            return Err(Error::BufferTooShort);
+        }
         let packet_body_len =
             mem::size_of::<KeyFrameFields>() + mic_len + KEY_DATA_LEN_BYTES + key_data.len();
-        let size = mem::size_of::<EapolFields>() + packet_body_len;
-        let packet_body_len = U16::new(packet_body_len as u16);
-        // The Vec implementation of Append will never fail to append, so none of the expects
-        // here should ever trigger.
-        let mut buf = Vec::with_capacity(size);
-        buf.append_value(&EapolFields { version, packet_type: PacketType::KEY, packet_body_len })
-            .expect("bad eapol allocation");
-        buf.append_value(&key_frame_fields).expect("bad eapol allocation");
+        let packet_body_len = wire_len(packet_body_len)?;
+        let mut bytes = Zeroizing::new([0; MAX_TX_LEN]);
+        let mut buf = BufferWriter::new(&mut bytes[..]);
+        buf.append_value(&EapolFields { version, packet_type: PacketType::KEY, packet_body_len })?;
+        buf.append_value(&key_frame_fields)?;
         let mic_offset = if KeyInformation(key_frame_fields.key_info.get()).key_mic() {
             Some(mem::size_of::<EapolFields>() + mem::size_of::<KeyFrameFields>())
         } else {
             None
         };
-        buf.append_bytes_zeroed(mic_len as usize).expect("bad eapol allocation");
-        buf.append_value(&U16::new(key_data.len() as u16)).expect("bad eapol allocation");
-        buf.append_bytes(&key_data[..]).expect("bad eapol allocation");
-        KeyFrameTxFinalizer { buf: buf.into(), mic_offset, mic_len }
+        buf.append_bytes_zeroed(mic_len)?;
+        buf.append_value(&wire_len(key_data.len())?)?;
+        buf.append_bytes(key_data)?;
+        let len = u8::try_from(buf.written()).map_err(|_| Error::BufferTooShort)?;
+        Ok(KeyFrameTxFinalizer { buf: KeyFrameBuf { buf: bytes, len }, mic_offset, mic_len })
     }
 
     /// Access a key frame buffer that may still need to have its MIC field populated. This should
-    /// generally only be used when calculating the MIC to pass to finalize_with_mic.
+    /// generally only be used when calculating the MIC to pass to `finalize_with_mic`.
     pub fn unfinalized_buf(&self) -> &[u8] {
         &self.buf[..]
     }
 
     /// Generate a final key frame buffer. Fails if the given MIC is the wrong size, or if the
-    /// key_mic bit is not set for this frame.
+    /// `key_mic` bit is not set for this frame.
     pub fn finalize_with_mic(mut self, mic: &[u8]) -> Result<KeyFrameBuf, Error> {
         match self.mic_offset {
             Some(offset) => {
                 if self.mic_len != mic.len() {
                     Err(Error::WrongMicLen(self.mic_len, mic.len()))
                 } else {
-                    self.buf[offset..offset + self.mic_len].copy_from_slice(mic);
-                    Ok(KeyFrameBuf { buf: self.buf, mic_len: self.mic_len })
+                    self.buf.buf[offset..offset + self.mic_len].copy_from_slice(mic);
+                    Ok(self.buf)
                 }
             }
             None => Err(Error::UnexpectedMic),
@@ -207,51 +214,28 @@ impl KeyFrameTxFinalizer {
     }
 
     /// Generate a final key frame buffer. Fails if the key_mic bit is set for this frame.
+    #[cfg(test)]
     pub fn finalize_without_mic(self) -> Result<KeyFrameBuf, Error> {
         match self.mic_offset {
-            None => Ok(KeyFrameBuf { buf: self.buf, mic_len: self.mic_len }),
+            None => Ok(self.buf),
             _ => Err(Error::ExpectedMic),
         }
     }
 }
 
-/// A KeyFrameBuf is a wrapper for a Vec<u8> that is guaranteed to contain a parseable
-/// eapol key frame.
-#[derive(Debug, PartialEq, Eq, Clone)]
+/// A finalized, bounded EAPOL-Key frame. The retry copy is also wiped on drop.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct KeyFrameBuf {
-    buf: Vec<u8>,
-    mic_len: usize,
+    buf: Zeroizing<[u8; MAX_TX_LEN]>,
+    len: u8,
 }
 
-impl KeyFrameBuf {
-    /// A FinalizedKeyFrameBuf guarantees that the buffer can be parsed as a KeyFrame, so this
-    /// should always succeed. Panics if the parse somehow fails.
-    pub fn keyframe(&self) -> KeyFrameRx<&[u8]> {
-        KeyFrameRx::parse(self.mic_len, &self.buf[..])
-            .expect("finalized eapol keyframe buffer failed to parse")
-    }
-
-    /// A mutable keyframe may be rendered invalid, violating the KeyFrameBuf contract, so this
-    /// instead populates the passed buffer with the keyframe contents. Panics if the parse somehow
-    /// fails.
-    pub fn copy_keyframe_mut<'a>(&self, buf: &'a mut Vec<u8>) -> KeyFrameRx<&'a mut [u8]> {
-        buf.extend_from_slice(&self.buf[..]);
-        KeyFrameRx::parse(self.mic_len, &mut buf[..])
-            .expect("finalized eapol keyframe buffer failed to parse")
-    }
-}
-
-impl std::ops::Deref for KeyFrameBuf {
+impl core::ops::Deref for KeyFrameBuf {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        &self.buf[..]
-    }
-}
-
-impl From<KeyFrameBuf> for Vec<u8> {
-    fn from(src: KeyFrameBuf) -> Vec<u8> {
-        src.buf
+        &self.buf[..usize::from(self.len)]
     }
 }
 
@@ -273,8 +257,6 @@ impl From<KeyFrameBuf> for Vec<u8> {
 pub struct KeyDescriptor(u8);
 
 impl KeyDescriptor {
-    pub const RESERVED: Self = Self(0);
-    pub const RC4: Self = Self(1);
     pub const IEEE802DOT11: Self = Self(2);
 
     // This descriptor is specified by the WiFi Alliance WPA standard rather than IEEE.
@@ -321,37 +303,61 @@ impl ProtocolVersion {
 pub struct PacketType(u8);
 
 impl PacketType {
-    pub const EAP: Self = Self(0);
-    pub const START: Self = Self(1);
-    pub const LOGOFF: Self = Self(2);
     pub const KEY: Self = Self(3);
-    pub const ASF_ALERT: Self = Self(4);
-    pub const MKA: Self = Self(5);
-    pub const ANNOUNCEMENT_GENERIC: Self = Self(6);
-    pub const ANNOUNCEMENT_SPECIFIC: Self = Self(7);
-    pub const ANNOUNCEMENT_REQ: Self = Self(8);
 }
 
 // IEEE Std 802.11-2016, 12.7.2, Figure 12-33
-#[bitfield(
-    0..=2   key_descriptor_version,
-    3       key_type as KeyType(bool),
-    // WFA, WPA1 Spec. 3.1, Chapter 2.2.4, Key Information.
-    // These bits are reserved for non-WPA1 protection.
-    4..=5   legacy_wpa1_key_id,
-    6       install,
-    7       key_ack,
-    8       key_mic,
-    9       secure,
-    10      error,
-    11      request,
-    12      encrypted_key_data,
-    13      smk_message,
-    14..=15 _, // reserved
-)]
-#[derive(IntoBytes, KnownLayout, FromBytes, Immutable, PartialEq, Clone, Default)]
-#[repr(C)]
+// The Fuchsia bitfield proc macro is internal to its build. Keep the same
+// accessor names for the bits used by the supplicant.
+#[derive(Debug, PartialEq, Clone, Default)]
 pub struct KeyInformation(pub u16);
+
+macro_rules! key_info_bit {
+    ($bit:literal, $get:ident $(, $with:ident)?) => {
+        pub fn $get(&self) -> bool { self.0 & (1 << $bit) != 0 }
+        $(
+            pub fn $with(self, value: bool) -> Self {
+                Self((self.0 & !(1 << $bit)) | (u16::from(value) << $bit))
+            }
+        )?
+    };
+}
+
+impl KeyInformation {
+    pub fn key_descriptor_version(&self) -> u16 {
+        self.0 & 7
+    }
+
+    pub fn with_key_descriptor_version(self, version: u16) -> Self {
+        Self((self.0 & !7) | (version & 7))
+    }
+
+    pub fn key_type(&self) -> KeyType {
+        KeyType(self.0 & (1 << 3) != 0)
+    }
+
+    pub fn with_key_type(self, key_type: KeyType) -> Self {
+        Self((self.0 & !(1 << 3)) | (u16::from(key_type.0) << 3))
+    }
+
+    // WFA, WPA1 Spec. 3.1, Chapter 2.2.4. Reserved for non-WPA1 protection.
+    pub fn legacy_wpa1_key_id(&self) -> u16 {
+        (self.0 >> 4) & 3
+    }
+
+    pub fn with_legacy_wpa1_key_id(self, id: u16) -> Self {
+        Self((self.0 & !(3 << 4)) | ((id & 3) << 4))
+    }
+
+    key_info_bit!(6, install);
+    key_info_bit!(7, key_ack);
+    key_info_bit!(8, key_mic, with_key_mic);
+    key_info_bit!(9, secure, with_secure);
+    key_info_bit!(10, error, with_error);
+    key_info_bit!(11, request, with_request);
+    key_info_bit!(12, encrypted_key_data);
+    key_info_bit!(13, smk_message);
+}
 
 #[derive(IntoBytes, KnownLayout, FromBytes, Immutable, Debug, Clone, Unaligned)]
 #[repr(C, packed)]
@@ -372,7 +378,7 @@ pub struct KeyFrameFields {
     pub key_nonce: [u8; 32],
     pub key_iv: [u8; 16],
     pub key_rsc: U64,
-    _reserved: [u8; 8],
+    reserved: [u8; 8],
 }
 
 impl KeyFrameFields {
@@ -394,58 +400,69 @@ impl KeyFrameFields {
             key_nonce,
             key_iv,
             key_rsc: U64::new(key_rsc),
-            _reserved: [0u8; 8],
+            reserved: [0u8; 8],
         }
     }
 
     pub fn key_info(&self) -> KeyInformation {
         KeyInformation(self.key_info.get())
     }
-    pub fn set_key_info(&mut self, key_info: KeyInformation) {
-        let KeyInformation(key_info) = key_info;
-        self.key_info = U16::new(key_info);
-    }
-}
 
-pub fn to_array<A>(slice: &[u8]) -> A
-where
-    A: Sized + Default + AsMut<[u8]>,
-{
-    let mut array = Default::default();
-    <A as AsMut<[u8]>>::as_mut(&mut array).clone_from_slice(slice);
-    array
+    pub fn reserved_is_zero(&self) -> bool {
+        self.reserved == [0; 8]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
-    use wlan_common::buffer_writer::BufferWriter;
+    use crate::buffer_writer::BufferWriter;
+    use alloc::{vec, vec::Vec};
 
-    #[cfg(feature = "benchmarks")]
-    mod benches {
-        use super::*;
-        use test::{Bencher, black_box};
+    #[test]
+    fn declared_body_bounds_all_key_fields() {
+        let mut buf = [0; 103];
+        buf[..4].copy_from_slice(&[1, 3, 0, 98]);
+        buf[98] = 3;
+        assert!(KeyFrameRx::parse(16, &buf[..]).is_ok());
+        for len in (0u16..98).chain(u16::MAX - 3..=u16::MAX) {
+            buf[2..4].copy_from_slice(&len.to_be_bytes());
+            assert!(KeyFrameRx::parse(16, &buf[..]).is_err());
+        }
+    }
 
-        #[bench]
-        fn bench_key_frame_from_bytes(b: &mut Bencher) {
-            let frame: Vec<u8> = vec![
-                0x01, 0x03, 0x00, 0xb3, 0x02, 0x00, 0x8a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x01, 0x39, 0x5c, 0xc7, 0x6e, 0x1a, 0xe9, 0x9f, 0xa0, 0xb1, 0x22, 0x79,
-                0xfe, 0xc3, 0xb9, 0xa9, 0x9e, 0x1d, 0x9a, 0x21, 0xb8, 0x47, 0x51, 0x38, 0x98, 0x25,
-                0xf8, 0xc7, 0xca, 0x55, 0x86, 0xbc, 0xda, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x54, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01,
-                0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03,
-                0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02,
-                0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01,
-                0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03,
-                0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02,
-                0x03,
-            ];
-            b.iter(|| KeyFrameRx::parse(black_box(16), &frame[..]));
+    #[test]
+    fn maximum_rx_size_includes_padding() {
+        let mut buf = [0x5a; MAX_EAPOL_LEN + 1];
+        buf[..2].copy_from_slice(&[1, 3]);
+        buf[2..4].copy_from_slice(&u16::try_from(MAX_EAPOL_LEN - 4).unwrap().to_be_bytes());
+        buf[97..99].copy_from_slice(&u16::try_from(MAX_KEY_DATA_LEN).unwrap().to_be_bytes());
+        let frame = KeyFrameRx::parse(MIC_LEN, &buf[..MAX_EAPOL_LEN]).unwrap();
+        assert!(frame.has_exact_body_len());
+        assert_eq!(frame.key_data.len(), MAX_KEY_DATA_LEN);
+        let mut copy = [0; MAX_EAPOL_LEN];
+        frame.write_into(false, &mut BufferWriter::new(&mut copy[..])).unwrap();
+        assert_eq!(copy, buf[..MAX_EAPOL_LEN]);
+        assert!(matches!(KeyFrameRx::parse(MIC_LEN, &buf[..]), Err(Error::FrameTooLong)));
+    }
+
+    #[test]
+    fn bounded_tx_checks_lengths_before_serializing() {
+        let data = [0; MAX_TX_LEN - HEADER_LEN + 1];
+        let serialize = |len, mic_len| {
+            KeyFrameTx::new(
+                ProtocolVersion::IEEE802DOT1X2001,
+                KeyFrameFields::default(),
+                &data[..len],
+                mic_len,
+            )
+            .serialize()
+        };
+        let full = serialize(data.len() - 1, MIC_LEN).unwrap();
+        assert_eq!(full.unfinalized_buf().len(), MAX_TX_LEN);
+        assert!(matches!(serialize(data.len(), MIC_LEN), Err(Error::BufferTooShort)));
+        for len in [0, MIC_LEN - 1, MIC_LEN + 1, usize::MAX] {
+            assert!(matches!(serialize(0, len), Err(Error::WrongMicLen(..))));
         }
     }
 
@@ -472,7 +489,7 @@ mod tests {
             0x00,
         ];
         let result = KeyFrameRx::parse(16, &frame[..]);
-        assert_matches!(result, Err(Error::WrongEapolFrame));
+        assert!(matches!(result, Err(Error::WrongEapolFrame)));
     }
 
     #[test]
@@ -518,7 +535,7 @@ mod tests {
             0x03, 0x01,
         ];
         let result = KeyFrameRx::parse(16, &frame[..]);
-        assert_matches!(result, Err(Error::FrameTruncated));
+        assert!(matches!(result, Err(Error::FrameTruncated)));
     }
 
     #[test]
@@ -534,7 +551,7 @@ mod tests {
             0x03, 0x01, 0x02, 0x03,
         ];
         let result = KeyFrameRx::parse(16, &frame[..]);
-        assert_matches!(result, Err(Error::WrongPacketBodyLength(0xff, 0x62)));
+        assert!(matches!(result, Err(Error::WrongPacketBodyLength(0xff, 0x62))));
     }
 
     #[test]
@@ -603,7 +620,7 @@ mod tests {
         let mut buf = [0u8; 40];
         let mut writer = BufferWriter::new(&mut buf[..]);
         let result = keyframe.write_into(true, &mut writer);
-        assert_matches!(result, Err(Error::BufferTooShort));
+        assert!(matches!(result, Err(Error::BufferTooShort)));
     }
 
     #[test]
@@ -640,11 +657,12 @@ mod tests {
     }
 
     fn verify_as_bytes_result(keyframe: KeyFrameRx<&[u8]>, clear_mic: bool, expected: &[u8]) {
-        let mut buf = Vec::with_capacity(128);
+        let mut storage = [0; MAX_EAPOL_LEN];
+        let mut buf = BufferWriter::new(&mut storage[..]);
         keyframe.write_into(clear_mic, &mut buf).expect("failed to convert keyframe to bytes");
-        let written = buf.len();
-        let left_over = buf.split_off(written);
-        assert_eq!(&buf[..], expected);
+        let written = buf.written();
+        let (buf, left_over) = storage.split_at(written);
+        assert_eq!(buf, expected);
         assert!(left_over.iter().all(|b| *b == 0));
     }
 
@@ -679,9 +697,9 @@ mod tests {
         assert_eq!(&keyframe.key_frame_fields.key_nonce[..], &nonce[..]);
         assert_eq!(keyframe.key_frame_fields.key_rsc.get(), 0);
         let mic = [0; 16];
-        assert_eq!(&keyframe.key_mic[..], mic);
+        assert_eq!(keyframe.key_mic, mic);
         let data: Vec<u8> = vec![0x01, 0x02, 0x03];
-        assert_eq!(&keyframe.key_data[..], &data[..]);
+        assert_eq!(keyframe.key_data, &data[..]);
     }
 
     #[test]
@@ -714,10 +732,11 @@ mod tests {
                 iv,
                 0,
             ),
-            data,
+            &data,
             16,
         )
         .serialize()
+        .expect("test frame fits")
         .finalize_without_mic()
         .expect("failed to construct eapol keyframe without mic");
         assert_eq!(&new_frame[..], &expected_frame[..]);
@@ -743,18 +762,20 @@ mod tests {
                 iv,
                 0,
             ),
-            data,
+            &data,
             16,
         );
         new_frame
             .clone()
             .serialize()
+            .expect("test frame fits")
             .finalize_without_mic()
             .expect_err("should fail when finalizing keyframe without expected mic");
         new_frame.key_frame_fields.key_info = U16::new(0x008a);
         new_frame
             .serialize()
-            .finalize_with_mic(&vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16][..])
+            .expect("test frame fits")
+            .finalize_with_mic(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
             .expect_err("should fail when finalizing keyframe with unexpected mic");
     }
 
@@ -809,10 +830,11 @@ mod tests {
                 iv,
                 0,
             ),
-            data,
+            &data,
             16,
         )
-        .serialize();
+        .serialize()
+        .expect("test frame fits");
         assert_eq!(new_frame.unfinalized_buf(), &zeroed_mic_frame[..]);
         let new_frame = new_frame
             .finalize_with_mic(&mic[..])
